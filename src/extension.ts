@@ -1,0 +1,297 @@
+import { randomBytes } from 'node:crypto';
+import * as vscode from 'vscode';
+import { loopback, route, startProxy, upstreamHeader, validateUpstream } from './proxy';
+import type { ProxyConfig, ProxyEvent, RunningProxy } from './proxy';
+
+const namespace = 'rateLimitProxy';
+const storedUpstreamKey = 'rateLimitProxy.upstreamCredential';
+const storedLocalKey = 'rateLimitProxy.localKey';
+const autoStartKey = 'rateLimitProxy.autoStart';
+
+class SetupError extends Error {}
+
+function configuration() {
+  return vscode.workspace.getConfiguration(namespace);
+}
+
+function userSetting<T>(name: string): T {
+  const values = configuration().inspect<T>(name);
+  return (values?.globalValue ?? values?.defaultValue) as T;
+}
+
+function usableDesktop(): boolean {
+  return vscode.env.uiKind === vscode.UIKind.Desktop && !vscode.env.remoteName && vscode.workspace.isTrusted;
+}
+
+function configuredPort(): number {
+  const port = userSetting<number>('port');
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new SetupError('Set an integer proxy port from 1024 to 65535.');
+  return port;
+}
+
+function parseUrl(value: string): URL {
+  try {
+    return validateUpstream(value);
+  } catch (error) {
+    throw new SetupError((error as Error).message);
+  }
+}
+
+function configuredCodes(setting: string): string[] {
+  const codes = userSetting<unknown>(setting);
+  if (!Array.isArray(codes) || codes.some((code) => typeof code !== 'string' || !code.trim())) {
+    throw new SetupError(`Review the proxy’s ${setting} setting. Use exact, nonempty strings.`);
+  }
+  return codes;
+}
+
+function readRetryPolicy(): ProxyConfig['retry'] {
+  const path = userSetting<string>('jsonSecondsPath');
+  if (typeof path !== 'string' || (path && !/^[\w-]+(?:\.[\w-]+)*$/.test(path))) {
+    throw new SetupError('Enter the exact dot-separated JSON seconds field in proxy settings.');
+  }
+  const trustJsonSeconds429 = userSetting<boolean>('trustJsonSeconds429') === true;
+  if (trustJsonSeconds429 && !path) throw new SetupError('Set a JSON seconds field before trusting JSON-only 429s.');
+  return {
+    transientCodes: configuredCodes('transientCodes'),
+    terminalCodes: configuredCodes('terminalCodes'),
+    jsonSecondsPath: path ? path.split('.') : [],
+    trustHeaderOnly429: userSetting<boolean>('trustHeaderOnly429') === true,
+    trustJsonSeconds429,
+  };
+}
+
+interface StoredCredential { upstream: string; key: string }
+
+async function getCredential(secrets: vscode.SecretStorage): Promise<StoredCredential | undefined> {
+  const raw = await secrets.get(storedUpstreamKey);
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.upstream === 'string' && typeof parsed.key === 'string') return parsed;
+  } catch {
+    // Run Configure again if the stored value is damaged.
+  }
+  return undefined;
+}
+
+const authChoices = [
+  { label: 'Authorization: Bearer', value: 'bearer' },
+  { label: 'api-key', value: 'api-key' },
+  { label: 'x-api-key', value: 'x-api-key' },
+] as const;
+
+async function configure(context: vscode.ExtensionContext): Promise<void> {
+  const current = userSetting<string>('upstreamUrl');
+  const entered = await vscode.window.showInputBox({
+    title: 'AI Rate Limit Proxy · Upstream HTTPS URL',
+    prompt: 'Enter the full OpenAI-compatible Chat Completions URL.',
+    value: current || '',
+    placeHolder: 'https://provider.example/v1/chat/completions',
+    ignoreFocusOut: true,
+    validateInput: (text) => {
+      try {
+        parseUrl(text);
+        return undefined;
+      } catch (error) {
+        return (error as SetupError).message;
+      }
+    },
+  });
+  if (entered === undefined) return;
+  const endpoint = parseUrl(entered).href;
+  const auth = await vscode.window.showQuickPick(authChoices, {
+    title: 'AI Rate Limit Proxy · Upstream Authentication', ignoreFocusOut: true,
+  });
+  if (!auth) return;
+
+  const credential = await getCredential(context.secrets);
+  const reuse = credential?.upstream === endpoint;
+  const key = await vscode.window.showInputBox({
+    title: 'AI Rate Limit Proxy · Upstream API Key',
+    prompt: reuse ? 'Enter a new key, or leave empty to keep the key for this endpoint.' : 'Enter the API key for this upstream.',
+    password: true,
+    ignoreFocusOut: true,
+    validateInput: (text) => {
+      try {
+        upstreamHeader(auth.value, text || (reuse ? credential.key : ''));
+        return undefined;
+      } catch {
+        return 'Enter a nonempty API key without spaces.';
+      }
+    },
+  });
+  if (key === undefined) return;
+  const value = key || (reuse ? credential.key : '');
+  upstreamHeader(auth.value, value);
+  await configuration().update('upstreamAuth', auth.value, vscode.ConfigurationTarget.Global);
+  await configuration().update('upstreamUrl', endpoint, vscode.ConfigurationTarget.Global);
+  await context.secrets.store(storedUpstreamKey, JSON.stringify({ upstream: endpoint, key: value }));
+  void vscode.window.showInformationMessage(
+    'AI Rate Limit Proxy saved. Review the provider’s retry rules, then start or restart the proxy.',
+    'Open Retry Settings',
+  ).then((choice) => {
+    if (choice) return vscode.commands.executeCommand('workbench.action.openSettings', '@ext:' + context.extension.id);
+    return undefined;
+  });
+}
+
+let deactivateProxy: (() => Thenable<unknown>) | undefined;
+
+export function activate(context: vscode.ExtensionContext): void {
+  const output = vscode.window.createOutputChannel('AI Rate Limit Proxy', { log: true });
+  const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left);
+  status.name = 'AI Rate Limit Proxy';
+  status.command = namespace + '.showOutput';
+  context.subscriptions.push(output, status);
+
+  let running: RunningProxy | undefined;
+  let waitUntil = 0;
+  let ticker: NodeJS.Timeout | undefined;
+  let queue = Promise.resolve();
+
+  function serialize(task: () => Promise<void>): Promise<void> {
+    const next = queue.then(task);
+    queue = next.catch(() => { /* A failed command must not prevent later commands. */ });
+    return next;
+  }
+
+  async function localKey(): Promise<string> {
+    const saved = await context.secrets.get(storedLocalKey);
+    if (saved) return saved;
+    const generated = randomBytes(32).toString('base64url');
+    await context.secrets.store(storedLocalKey, generated);
+    return generated;
+  }
+
+  function updateStatus(): void {
+    if (!running) {
+      status.hide();
+      return;
+    }
+    const seconds = Math.ceil((waitUntil - performance.now()) / 1000);
+    status.text = seconds === Infinity ? '$(clock) AI Proxy paused'
+      : seconds > 0 ? `$(clock) AI Proxy ${seconds}s` : '$(plug) AI Proxy';
+    status.tooltip = seconds === Infinity ? 'Cooldown exceeds the supported range. Stop the proxy to reset it.' : running.endpoint;
+    status.show();
+    if (seconds <= 0 || seconds === Infinity) {
+      clearInterval(ticker);
+      ticker = undefined;
+    }
+  }
+
+  function report(event: ProxyEvent): void {
+    if (event.kind === 'cooldown') {
+      const wait = event.waitMs!;
+      waitUntil = Math.max(waitUntil, performance.now() + wait);
+      output.info(Number.isFinite(wait) ? `Upstream 429. Cooldown ${Math.ceil(wait / 1000)}s.` : 'Upstream 429. Cooldown exceeds the supported range.');
+      updateStatus();
+      if (Number.isFinite(waitUntil)) ticker ??= setInterval(updateStatus, 1000);
+    } else if (event.kind === 'replay') {
+      output.info('Replaying request after cooldown.');
+    } else if (event.kind === 'cancelled') {
+      output.info('Client cancelled the request.');
+    } else if (event.status === 401 || event.status === 403) {
+      output.info(`Upstream authentication failed (HTTP ${event.status}). Check the API key and upstream authentication mode.`);
+    } else if (event.status !== undefined) {
+      output.info(`Returning HTTP ${event.status}.`);
+    }
+  }
+
+  async function start(): Promise<void> {
+    if (running) return;
+    if (!usableDesktop()) throw new SetupError('Use a trusted local desktop VS Code workspace.');
+    const endpoint = parseUrl(userSetting<string>('upstreamUrl') || '').href;
+    const credential = await getCredential(context.secrets);
+    if (!credential || credential.upstream !== endpoint) throw new SetupError('Run AI Rate Limit Proxy: Configure to store the key for this endpoint.');
+    const auth = userSetting<ProxyConfig['auth']>('upstreamAuth');
+    if (!authChoices.some((choice) => choice.value === auth)) throw new SetupError('Select an upstream authentication mode.');
+    const retry = readRetryPolicy();
+    const port = configuredPort();
+    try {
+      running = await startProxy({ port, upstream: endpoint, auth, upstreamKey: credential.key, localKey: await localKey(), retry }, { onEvent: report });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'EADDRINUSE') {
+        throw new SetupError(`Proxy port ${port} is in use. Stop the other listener or change the port and Custom Endpoint URL.`);
+      }
+      throw error;
+    }
+    output.info(`Listening on ${running.endpoint}.`);
+    if (!retry.transientCodes.length && !retry.trustHeaderOnly429 && !retry.trustJsonSeconds429) {
+      output.info('No provider retry rule configured. Upstream 429 responses are passed through.');
+    }
+    updateStatus();
+  }
+
+  async function stop(): Promise<void> {
+    const proxy = running;
+    running = undefined;
+    waitUntil = 0;
+    clearInterval(ticker);
+    ticker = undefined;
+    status.hide();
+    if (proxy) {
+      await proxy.stop();
+      output.info('Stopped the proxy.');
+    }
+  }
+
+  function register(command: string, action: () => Promise<void>): void {
+    context.subscriptions.push(vscode.commands.registerCommand(namespace + '.' + command, () =>
+      serialize(async () => {
+        try {
+          await action();
+        } catch (error) {
+          const message = error instanceof SetupError ? error.message : 'AI Rate Limit Proxy could not complete this command.';
+          output.info(message);
+          void vscode.window.showErrorMessage(message);
+        }
+      })));
+  }
+
+  register('configure', async () => {
+    if (!usableDesktop()) throw new SetupError('Use a trusted local desktop VS Code workspace.');
+    await configure(context);
+  });
+  register('start', async () => {
+    await start();
+    await context.globalState.update(autoStartKey, true);
+  });
+  register('stop', async () => {
+    await stop();
+    await context.globalState.update(autoStartKey, false);
+  });
+  register('cancelPendingRetries', async () => {
+    const count = running?.cancelPendingRetries() ?? 0;
+    const message = count
+      ? `Cancelled ${count} pending proxy ${count === 1 ? 'retry' : 'retries'}.`
+      : 'No proxy retries are waiting.';
+    output.info(message);
+    void vscode.window.showInformationMessage(message);
+  });
+  register('copyEndpoint', async () => {
+    const url = running?.endpoint ?? `http://${loopback}:${configuredPort()}${route}`;
+    await vscode.env.clipboard.writeText(url);
+    void vscode.window.showInformationMessage('Copied the proxy’s local endpoint.');
+  });
+  register('copyKey', async () => {
+    if (!usableDesktop()) throw new SetupError('Use a trusted local desktop VS Code workspace.');
+    const key = await localKey();
+    await vscode.env.clipboard.writeText(key);
+    void vscode.window.showInformationMessage(`Copied the local key. Use it only in the proxy’s Custom Endpoint configuration.`);
+  });
+  register('showOutput', async () => output.show());
+
+  deactivateProxy = () => serialize(stop);
+  if (context.globalState.get(autoStartKey) && usableDesktop()) {
+    void serialize(start).catch((error) => {
+      const message = error instanceof SetupError ? error.message : 'AI Rate Limit Proxy could not start.';
+      output.info(message);
+      void vscode.window.showErrorMessage(message);
+    });
+  }
+}
+
+export function deactivate(): Thenable<unknown> | undefined {
+  return deactivateProxy?.();
+}

@@ -1,0 +1,532 @@
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const { once } = require('node:events');
+const { mkdtempSync, readFileSync, rmSync } = require('node:fs');
+const { request } = require('node:http');
+const { createServer } = require('node:https');
+const { connect } = require('node:net');
+const { tmpdir } = require('node:os');
+const path = require('node:path');
+const { after, before, test } = require('node:test');
+const { setTimeout: sleep } = require('node:timers/promises');
+const { loopback, localKeyHeader, route, startProxy, validateUpstream } = require('../out/proxy');
+
+const localKey = 'test-local-unique';
+const upstreamKey = 'test-upstream-unique';
+const bytes = Buffer.from('{"model" : "test", "stream": true}');
+const transient = { error: { code: 'tokens_busy' } };
+const errorBytes = Buffer.from(JSON.stringify(transient));
+const shortLimits = { budgetMs: 1500, responseReserveMs: 100, inspectMs: 120, streamIdleMs: 140 };
+let temp, credentials, ca;
+
+before(() => {
+  temp = mkdtempSync(path.join(tmpdir(), 'rate-limit-proxy-test-'));
+  execFileSync('openssl', [
+    'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-batch', '-days', '1',
+    '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1',
+    '-keyout', path.join(temp, 'key.pem'), '-out', path.join(temp, 'cert.pem'),
+  ], { stdio: 'ignore' });
+  ca = readFileSync(path.join(temp, 'cert.pem'));
+  credentials = { cert: ca, key: readFileSync(path.join(temp, 'key.pem')) };
+});
+
+after(() => { if (temp) rmSync(temp, { recursive: true, force: true }); });
+
+function throttled(response, body = transient, headers = {}) {
+  response.writeHead(429, { 'content-type': 'application/json', ...headers });
+  response.end(JSON.stringify(body));
+}
+
+async function setup(t, handler, overrides = {}) {
+  const attempts = [];
+  const events = [];
+  const server = createServer(credentials, async (req, res) => {
+    try {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const entry = { at: performance.now(), body: Buffer.concat(chunks), headers: req.headers, url: req.url };
+      attempts.push(entry);
+      handler(req, res, attempts.length, entry);
+    } catch {
+      res.destroy();
+    }
+  });
+  await new Promise((resolve) => server.listen(0, loopback, resolve));
+  t.after(() => {
+    server.close();
+    server.closeAllConnections();
+  });
+  const config = {
+    port: 0, upstream: `https://${loopback}:${server.address().port}/custom/chat/completions?version=fixture`,
+    auth: 'bearer', upstreamKey, localKey,
+    retry: {
+      transientCodes: ['tokens_busy'],
+      terminalCodes: ['quota_hold'],
+      jsonSecondsPath: ['error', 'seconds'],
+      trustHeaderOnly429: false,
+      trustJsonSeconds429: false,
+      ...overrides.retry,
+    },
+  };
+  const options = {
+    ca: overrides.untrusted ? undefined : ca,
+    limits: { ...shortLimits, ...overrides.limits },
+    onEvent: (event) => events.push({ ...event, at: performance.now() }),
+  };
+  const proxy = await startProxy(config, options);
+  t.after(() => proxy.stop());
+  return { proxy, attempts, events, config, options };
+}
+
+function begin(endpoint, options = {}) {
+  const { body = bytes, auth = localKey, headers = {}, method = 'POST', onChunk, onHeaders } = options;
+  let requestHandle;
+  const result = new Promise((resolve, reject) => {
+    requestHandle = request(endpoint, {
+      method, agent: false,
+      headers: { 'content-type': 'application/json', ...(auth === null ? {} : { [localKeyHeader]: auth }), ...headers },
+    }, (response) => {
+      onHeaders?.(response);
+      const data = [];
+      response.on('data', (chunk) => {
+        data.push(chunk);
+        onChunk?.(chunk);
+      });
+      response.on('error', reject);
+      response.on('end', () => resolve({ status: response.statusCode, headers: response.headers, distinct: response.headersDistinct, body: Buffer.concat(data) }));
+    });
+    requestHandle.on('error', reject);
+    requestHandle.end(body);
+  });
+  return { result, cancel: () => requestHandle.destroy() };
+}
+
+async function until(predicate, limit = 1200) {
+  const deadline = performance.now() + limit;
+  while (!predicate()) {
+    assert.ok(performance.now() < deadline, 'timed out waiting for expected fixture state');
+    await sleep(5);
+  }
+}
+
+for (const hint of ['header', 'json']) test(`HTTPS ${hint} retry waits and relays paced SSE with original request bytes`, async (t) => {
+  let sentAt, endedAt, firstChunkAt;
+  const first = 'data: {"choices":[{"delta":{"content":"started"}}]}\n\n';
+  const second = 'data: {"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}\n\ndata: [DONE]\n\n';
+  const { proxy, attempts, events } = await setup(t, (_req, res, count) => {
+    if (count === 1) {
+      const body = hint === 'json' ? { error: { code: 'tokens_busy', seconds: 0.31 } } : transient;
+      const header = hint === 'header' ? { 'retry-after': '1' } : {};
+      throttled(res, body, header);
+      sentAt = performance.now();
+    } else {
+      res.writeHead(200, { 'content-type': 'text/event-stream', connection: 'close, x-hop', 'x-hop': 'remove' });
+      res.write(first);
+      setTimeout(() => {
+        endedAt = performance.now();
+        res.end(second);
+      }, 60);
+    }
+  });
+  const result = await begin(proxy.endpoint, {
+    headers: { authorization: 'Bearer wrong-local-credential', 'x-api-key': 'wrong-client-key', 'idempotency-key': 'one' },
+    onChunk: () => { firstChunkAt ??= performance.now(); },
+  }).result;
+  assert.equal(result.status, 200);
+  assert.equal(result.body.toString(), first + second);
+  assert.ok(firstChunkAt < endedAt);
+  assert.equal(result.headers['x-hop'], undefined);
+  assert.equal(attempts.length, 2);
+  assert.ok(attempts[1].at - sentAt >= (hint === 'header' ? 1000 : 310));
+  for (const entry of attempts) {
+    assert.deepEqual(entry.body, bytes);
+    assert.equal(entry.url, '/custom/chat/completions?version=fixture');
+    assert.equal(entry.headers.authorization, 'Bearer ' + upstreamKey);
+    assert.equal(entry.headers[localKeyHeader], undefined);
+    assert.equal(entry.headers['x-api-key'], undefined);
+    assert.equal(entry.headers.via, '1.1 ai-rate-limit-proxy');
+    assert.equal(entry.headers['idempotency-key'], 'one');
+  }
+  assert.equal(events.filter((event) => event.kind === 'replay').length, 1);
+  assert.ok(!JSON.stringify(events).includes(upstreamKey));
+});
+
+test('terminal or unknown 429 with valid hints passes through without cooldown', async (t) => {
+  const cases = [
+    { error: { code: 'unknown', seconds: 1 } },
+    { error: { code: 'quota_hold', type: 'tokens_busy', seconds: 1 } },
+  ];
+  const { proxy, attempts, events } = await setup(t, (_req, res, count) => throttled(res, cases[count - 1], { 'retry-after': '1' }));
+  for (const body of cases) {
+    const response = await begin(proxy.endpoint).result;
+    assert.equal(response.status, 429);
+    assert.equal(response.headers['retry-after'], '1');
+    assert.deepEqual(response.body, Buffer.from(JSON.stringify(body)));
+  }
+  assert.equal(attempts.length, 2);
+  assert.equal(events.filter((event) => event.kind === 'cooldown').length, 0);
+});
+
+test('second 429 extends shared cooldown, pending work cancels and the original generation never dispatches again', async (t) => {
+  let secondSent;
+  const { proxy, attempts, events } = await setup(t, (_req, res, count) => {
+    if (count <= 2) {
+      if (count === 1) throttled(res, { error: { code: 'tokens_busy', seconds: 0.3 } });
+      else setTimeout(() => {
+        throttled(res, { error: { code: 'tokens_busy', seconds: 0.4 } });
+        secondSent = performance.now();
+      }, 60);
+    } else res.end('next request');
+  });
+  const first = begin(proxy.endpoint);
+  await until(() => events.some(({ kind }) => kind === 'cooldown'));
+  const cancelled = begin(proxy.endpoint, { body: Buffer.from('cancelled') });
+  const ignored = assert.rejects(cancelled.result);
+  await sleep(20);
+  cancelled.cancel();
+  await ignored;
+  await until(() => attempts.length === 2);
+  const queued = begin(proxy.endpoint, { body: Buffer.from('independent') });
+  assert.equal((await first.result).status, 429);
+  assert.equal((await queued.result).status, 200);
+  assert.equal(attempts.length, 3);
+  assert.deepEqual(attempts[1].body, bytes);
+  assert.equal(attempts[2].body.toString(), 'independent');
+  assert.ok(attempts[2].at - secondSent >= 400);
+});
+
+test('over-budget wait preserves the provider 429 and blocks later dispatch, including overflow', async (t) => {
+  for (const hint of ['8', '9'.repeat(40)]) {
+    const { proxy, attempts } = await setup(t, (_req, res) => throttled(res, transient, { 'retry-after': hint }));
+    const first = await begin(proxy.endpoint).result;
+    assert.equal(first.status, 429);
+    assert.deepEqual(first.body, errorBytes);
+    const gated = await begin(proxy.endpoint).result;
+    assert.equal(gated.status, 429);
+    if (hint === '8') assert.ok(Number(gated.headers['retry-after']) > 0);
+    else assert.equal(gated.headers['retry-after'], undefined);
+    assert.equal(attempts.length, 1);
+  }
+});
+
+test('large, compressed and timed-out error inspections preserve the raw body without replay', async (t) => {
+  const payload = Buffer.alloc(300, 'x');
+  for (const mode of ['length', 'chunked', 'encoded', 'slow']) {
+    const { proxy, attempts, events } = await setup(t, (_req, res) => {
+      const headers = { 'retry-after': '0' };
+      if (mode === 'length') headers['content-length'] = payload.length;
+      if (mode === 'encoded') headers['content-encoding'] = 'gzip';
+      res.writeHead(429, headers);
+      res.write(payload.subarray(0, mode === 'slow' ? 20 : 160));
+      if (mode === 'slow') setTimeout(() => res.end(payload.subarray(20)), 170);
+      else res.end(payload.subarray(160));
+    }, { limits: { errorBytes: 128 }, retry: { trustHeaderOnly429: true } });
+    const response = await begin(proxy.endpoint).result;
+    assert.equal(response.status, 429);
+    assert.deepEqual(response.body, payload);
+    assert.equal(attempts.length, 1);
+    assert.equal(events.some(({ kind }) => kind === 'cooldown'), false);
+  }
+});
+
+test('pre-commit truncation reports 502, committed interruption and stalled relays terminate without replay', async (t) => {
+  for (const mode of ['before', 'after', 'stalled']) {
+    const { proxy, attempts } = await setup(t, (_req, res) => {
+      res.writeHead(mode === 'before' ? 429 : 500, { 'content-length': '100' });
+      res.write('partial');
+      if (mode !== 'stalled') setTimeout(() => res.destroy(), 30);
+    });
+    if (mode === 'before') assert.equal((await begin(proxy.endpoint).result).status, 502);
+    else await assert.rejects(begin(proxy.endpoint).result);
+    assert.equal(attempts.length, 1);
+  }
+});
+
+test('initial and replay header timeout or transport failure release capacity without another attempt', async (t) => {
+  for (const replay of [false, true]) {
+    for (const failure of ['timeout', 'network']) {
+      let handled = false;
+      const { proxy, attempts } = await setup(t, (_req, res, count) => {
+        if (replay && count === 1) return throttled(res, transient, { 'retry-after': '0' });
+        if (handled) return res.end('recovered');
+        handled = true;
+        if (failure === 'network') res.destroy();
+      }, { limits: { requests: 1, budgetMs: 600 } });
+      assert.equal((await begin(proxy.endpoint).result).status, failure === 'timeout' ? 504 : 502);
+      assert.equal(attempts.length, replay ? 2 : 1);
+      assert.equal((await begin(proxy.endpoint).result).body.toString(), 'recovered');
+    }
+  }
+});
+
+test('auth, route, request sizes, fixed HTTPS, redirects and bind/stop/reload boundaries', async (t) => {
+  const { proxy, attempts, config, options } = await setup(t, (_req, res, count) => {
+    if (count === 1) {
+      res.writeHead(307, { location: 'https://elsewhere.invalid/' });
+      res.end();
+    } else {
+      res.writeHead(401, { 'www-authenticate': 'Bearer' });
+      res.end('Provider authentication failed');
+    }
+  }, { limits: { bodyBytes: 128 } });
+  assert.equal((await begin(proxy.endpoint, { auth: 'bad' }).result).status, 401);
+  assert.equal((await begin(proxy.endpoint, { headers: { host: 'example.org' } }).result).status, 404);
+  assert.equal((await begin(proxy.endpoint + '?url=elsewhere').result).status, 404);
+  assert.equal((await begin(proxy.endpoint, { method: 'PUT' }).result).status, 405);
+  assert.equal((await begin(proxy.endpoint, { body: Buffer.alloc(129) }).result).status, 413);
+  assert.equal(attempts.length, 0);
+  assert.equal((await begin(proxy.endpoint).result).status, 502);
+  assert.equal(attempts.length, 1);
+  assert.equal((await begin(proxy.endpoint).result).headers['www-authenticate'], 'Bearer');
+  assert.throws(() => validateUpstream('http://example.org/'));
+  assert.throws(() => validateUpstream('https://user:key@example.org/'));
+  assert.throws(() => validateUpstream('https://example.org/#'));
+  const fixed = { ...config, port: Number(new URL(proxy.endpoint).port) };
+  await assert.rejects(startProxy(fixed, options), { code: 'EADDRINUSE' });
+  await Promise.all([proxy.stop(), proxy.stop()]);
+  const restarted = await startProxy(fixed, options);
+  await restarted.stop();
+});
+
+test('certificate errors fail closed and idle/incomplete sockets expire to restore capacity', async (t) => {
+  const untrusted = await setup(t, (_req, res) => res.end('unexpected'), { untrusted: true });
+  assert.equal((await begin(untrusted.proxy.endpoint).result).status, 502);
+  assert.equal(untrusted.attempts.length, 0);
+
+  const { proxy } = await setup(t, (_req, res) => res.end('ok'), { limits: { sockets: 1, headerMs: 100, uploadMs: 300 } });
+  const held = connect(Number(new URL(proxy.endpoint).port), loopback);
+  held.on('error', () => {});
+  const closed = once(held, 'close');
+  held.resume();
+  await once(held, 'connect');
+  held.write('POST /v1/chat/completions HTTP/1.1\r\n');
+  await assert.rejects(begin(proxy.endpoint).result);
+  await closed;
+  assert.equal((await begin(proxy.endpoint).result).body.toString(), 'ok');
+});
+
+test('request capacity and stop clean up an active streamed response', async (t) => {
+  let emitted = false;
+  const { proxy, attempts } = await setup(t, (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: in progress\n\n');
+  }, { limits: { requests: 1, streamIdleMs: 600 } });
+  const stream = begin(proxy.endpoint, { onChunk: () => { emitted = true; } });
+  const aborted = assert.rejects(stream.result);
+  await until(() => emitted);
+  assert.equal((await begin(proxy.endpoint).result).status, 503);
+  await proxy.stop();
+  await aborted;
+  assert.equal(attempts.length, 1);
+});
+
+
+test('accepts a standard local bearer without forwarding it and rejects a conflicting explicit key', async (t) => {
+  const { proxy, attempts } = await setup(t, (_req, res) => res.end('ok'));
+  const headers = { authorization: 'Bearer ' + localKey };
+  assert.equal((await begin(proxy.endpoint, { auth: 'bad', headers }).result).status, 401);
+  assert.equal((await begin(proxy.endpoint, { auth: null, headers }).result).status, 200);
+  assert.equal(attempts.length, 1);
+  assert.equal(attempts[0].headers.authorization, 'Bearer ' + upstreamKey);
+});
+
+test('cancelling the original during 429 inspection or after classification neither replays nor clears a published cooldown', async (t) => {
+  for (const classified of [false, true]) {
+    let opened, cooldownAt;
+    const { proxy, attempts, events } = await setup(t, (_req, res, count) => {
+      if (count > 1) return res.end('next');
+      if (classified) {
+        throttled(res, { error: { code: 'tokens_busy', seconds: 0.35 } });
+        cooldownAt = performance.now();
+      } else {
+        res.writeHead(429, { 'retry-after': '8' });
+        res.write('{"error":');
+        opened = true;
+      }
+    }, { retry: { trustHeaderOnly429: true } });
+    const first = begin(proxy.endpoint);
+    const cancelled = assert.rejects(first.result);
+    await until(() => classified ? events.some(({ kind }) => kind === 'cooldown') : opened);
+    first.cancel();
+    await cancelled;
+    await until(() => events.some(({ kind }) => kind === 'cancelled'));
+    const next = await begin(proxy.endpoint, { body: Buffer.from('next') }).result;
+    assert.equal(next.status, 200);
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[1].body.toString(), 'next');
+    if (classified) assert.ok(attempts[1].at - cooldownAt >= 350);
+    else assert.equal(events.some(({ kind }) => kind === 'cooldown'), false);
+    assert.equal(events.some(({ kind }) => kind === 'replay'), false);
+  }
+});
+
+test('explicitly cancelling retained retries returns the 429 and leaves the route cooldown in place', async (t) => {
+  let rejectedAt;
+  const { proxy, attempts, events } = await setup(t, (_req, res, count) => {
+    if (count === 1) {
+      throttled(res, { error: { code: 'tokens_busy', seconds: 0.4 } });
+      rejectedAt = performance.now();
+    } else res.end('later request');
+  });
+  const holding = begin(proxy.endpoint);
+  await until(() => events.some(({ kind }) => kind === 'cooldown'));
+  assert.equal(proxy.cancelPendingRetries(), 1);
+  assert.equal(proxy.cancelPendingRetries(), 0);
+  assert.equal((await holding.result).status, 429);
+  assert.equal(attempts.length, 1);
+  assert.equal((await begin(proxy.endpoint, { body: Buffer.from('later') }).result).status, 200);
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[1].body.toString(), 'later');
+  assert.ok(attempts[1].at - rejectedAt >= 400);
+});
+
+
+test('staggered 429 body starts the full delay at completion and leaves the downstream uncommitted', async (t) => {
+  let headersAt, bodyAt, downstreamAt;
+  const { proxy, attempts } = await setup(t, (_req, res, count) => {
+    if (count === 2) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end('data: [DONE]\n\n');
+      return;
+    }
+    res.writeHead(429, { 'content-type': 'application/json' });
+    res.write('{"error":{"code":"tokens_busy",');
+    headersAt = performance.now();
+    setTimeout(() => {
+      res.once('finish', () => { bodyAt = performance.now(); });
+      res.end('"seconds":0.36}}');
+    }, 160);
+  }, { limits: { inspectMs: 500 } });
+  const result = await begin(proxy.endpoint, { onHeaders: () => { downstreamAt = performance.now(); } }).result;
+  assert.equal(result.status, 200);
+  assert.equal(attempts.length, 2);
+  assert.ok(bodyAt - headersAt >= 140);
+  assert.ok(attempts[1].at - bodyAt >= 360, 'count the minimum from the completed error');
+  assert.ok(downstreamAt >= attempts[1].at, 'do not commit the downstream before the second attempt');
+});
+
+test('conflicting JSON keys and invalid UTF-8 never authorize replay or a cooldown', async (t) => {
+  const malformed = [
+    Buffer.from('{"error":{"code":"insufficient_quota","c\\u006fde":"tokens_busy","seconds":1}}'),
+    Buffer.from('{"error":{"code":"tokens_busy","seconds":0,"seconds":1}}'),
+    Buffer.from('{"error":{"code":"tokens_busy"},"err\\u006fr":{"code":"insufficient_quota"}}'),
+    Buffer.concat([Buffer.from('{"error":{"code":"tokens_busy","seconds":0,"message":"'), Buffer.from([0xc0]), Buffer.from('"}}')]),
+    Buffer.from('{"error":{"code":"tokens_busy"'),
+  ];
+  const { proxy, attempts, events } = await setup(t, (_req, res, count) => {
+    res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '1' });
+    res.end(malformed[count - 1]);
+  }, { retry: { trustHeaderOnly429: true, trustJsonSeconds429: true } });
+  for (const original of malformed) {
+    const result = await begin(proxy.endpoint).result;
+    assert.equal(result.status, 429);
+    assert.deepEqual(result.body, original);
+  }
+  assert.equal(attempts.length, malformed.length);
+  assert.equal(events.some((event) => event.kind === 'cooldown' || event.kind === 'replay'), false);
+});
+
+test('raw duplicate Retry-After fields survive terminal relay or trigger JSON fallback on a classified error', async (t) => {
+  const { proxy, attempts } = await setup(t, (_req, res, count) => {
+    if (count === 3) return res.end('replayed');
+    res.writeHead(429, [
+      'Content-Type', 'application/json', 'Retry-After', '17', 'Retry-After', '42',
+      'Connection', 'close, x-hop', 'X-Hop', 'strip-me',
+    ]);
+    const code = count === 1 ? 'insufficient_quota' : 'tokens_busy';
+    res.end(JSON.stringify({ error: { code, seconds: 0.32 } }));
+  });
+  const failed = await begin(proxy.endpoint).result;
+  assert.deepEqual(failed.distinct['retry-after'], ['17', '42']);
+  assert.equal(failed.headers['x-hop'], undefined);
+  assert.equal(attempts.length, 1);
+  assert.equal((await begin(proxy.endpoint).result).body.toString(), 'replayed');
+  assert.equal(attempts.length, 3);
+  assert.ok(attempts[2].at - attempts[1].at >= 320);
+  assert.ok(attempts[2].at - attempts[1].at < 1200);
+});
+
+test('upload timeout with valid headers returns 408 and releases admission without dispatch', async (t) => {
+  const { proxy, attempts } = await setup(t, (_req, res) => res.end('next'), { limits: { requests: 1, uploadMs: 100 } });
+  const response = await new Promise((resolve, reject) => {
+    const req = request(proxy.endpoint, {
+      method: 'POST', agent: false, headers: { 'content-length': '20', [localKeyHeader]: localKey },
+    }, (result) => {
+      result.resume();
+      result.once('end', () => resolve(result.statusCode));
+    });
+    req.on('error', reject);
+    req.write('incomplete');
+    t.after(() => req.destroy());
+  });
+  assert.equal(response, 408);
+  assert.equal(attempts.length, 0);
+  assert.equal((await begin(proxy.endpoint).result).status, 200);
+});
+
+test('headers-only committed failure and a client disconnect during streaming close upstream without replay', async (t) => {
+  let closed;
+  const { proxy, attempts } = await setup(t, (_req, res, count) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'content-length': '100' });
+    res.flushHeaders();
+    if (count === 1) setTimeout(() => res.destroy(), 45);
+    else if (count === 2) {
+      res.on('close', () => { closed = true; });
+      res.write('data: started\n\n');
+    }
+  }, { limits: { requests: 1 } });
+  let committed;
+  await assert.rejects(begin(proxy.endpoint, { onHeaders: (response) => { committed = response.statusCode; } }).result);
+  assert.equal(committed, 200);
+  const client = begin(proxy.endpoint, { onChunk: () => client.cancel() });
+  await assert.rejects(client.result);
+  await until(() => closed);
+  assert.equal(attempts.length, 2);
+});
+
+test('a downstream socket that stops reading expires its write stall and releases proxy admission', async (t) => {
+  let closed, usedWriteBuffer;
+  const settings = { limits: { requests: 1, writeStallMs: 100, streamIdleMs: 10_000 } };
+  const chunk = Buffer.alloc(64 * 1024, 'x');
+  const { proxy, attempts } = await setup(t, (_req, res, count) => {
+    if (count > 1) return res.end('recovered');
+    res.on('close', () => { closed = true; });
+    const fill = () => {
+      while (!res.destroyed) {
+        if (!res.write(chunk)) {
+          usedWriteBuffer = true;
+          res.once('drain', fill);
+          return;
+        }
+      }
+    };
+    fill();
+  }, settings);
+  const endpoint = new URL(proxy.endpoint);
+  const socket = connect(Number(endpoint.port), loopback);
+  socket.on('error', () => {});
+  t.after(() => socket.destroy());
+  await once(socket, 'connect');
+  socket.write(`POST ${endpoint.pathname} HTTP/1.1\r\nHost: ${endpoint.host}\r\n${localKeyHeader}: ${localKey}\r\nContent-Length: 2\r\n\r\n{}`);
+  // This peer never consumes its receive buffer.
+  await until(() => closed, 2400);
+  assert.ok(usedWriteBuffer);
+  assert.equal((await begin(proxy.endpoint).result).body.toString(), 'recovered');
+  assert.equal(attempts.length, 2);
+});
+
+test('a 429 that stalls after inspection timeout relays its headers, then aborts without replay', async (t) => {
+  let upstreamClosed, status;
+  const { proxy, attempts, events } = await setup(t, (_req, res, count) => {
+    if (count > 1) return res.end('recovered');
+    res.on('close', () => { upstreamClosed = true; });
+    res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '0' });
+    res.write('{"error":');
+  }, { limits: { requests: 1, inspectMs: 60, streamIdleMs: 80 }, retry: { trustHeaderOnly429: true } });
+  await assert.rejects(begin(proxy.endpoint, { onHeaders: (response) => { status = response.statusCode; } }).result);
+  await until(() => upstreamClosed);
+  assert.equal(status, 429);
+  assert.equal(attempts.length, 1);
+  assert.ok(!events.some(({ kind }) => kind === 'cooldown' || kind === 'replay'));
+  assert.equal((await begin(proxy.endpoint).result).body.toString(), 'recovered');
+});

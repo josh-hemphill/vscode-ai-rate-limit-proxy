@@ -1,0 +1,103 @@
+Council review record — VS Code rate-limit proxy extension delivery plan
+
+Council: A (council_a), B (council_b), C (council_c). All gpt-6.2-sol at high reasoning effort, initially forked without conversation history. Returning members received the same frozen revisions and rubric and assessed each independently. No facilitator vote. Category grade is the median; each category requires >= 9.2/10 and at least two pass votes. All five must pass on the same revision.
+
+Stable framings
+A — Consider how the evidence supports each criterion.
+B — Consider how each criterion applies across the specified contexts.
+C — Consider the fit between the observations and the rubric's definitions.
+
+Rubric vote, v1 — 0/3 approvals
+A REQUEST_CHANGES: make integration evidence explicit, require official docs and RFC, use a first-client experiment that stays connected after the required wait and identify failure disposition; require reviewers to trace specific delay, concurrency, and stream lifecycle cases.
+B REQUEST_CHANGES: trace activation through disposal and loopback location; exercise budget insufficiency, shared cooldown identity, cancellation, replay and response commitment; distinguish deterministic and live verification and tighten use of UNVERIFIED.
+C REQUEST_CHANGES: specify how inaccessible evidence and mandatory conditions affect scores; strengthen first experiment and real-provider gate; require cancellation, ambiguous/over-budget 429, streaming and concurrence walkthroughs.
+
+Rubric vote, v2 — approved 3/3
+v2 additions incorporate all proposed walkthroughs, primary evidence, first experiment with live release gate, and explicit evidentiary rules. Categories and targets are unchanged.
+A APPROVE: the required official documentation and scenarios, and evidence vs future-validation rules, are now explicit.
+B APPROVE: walkthroughs make routing, timeout, retry, concurrency, replay and streaming reviewable.
+C APPROVE: evidence, assumptions, deficiencies and mandatory failures are distinguishable with proportional plan-only expectations.
+Frozen rubric v2 sha256 27ff538d8c1b668ca26417491c950a5c76fc45f3529bd3374c6b3ce159cf57a3.
+
+Round 1 — plan r1
+Frozen plan r1 sha256 6f7ae22cce3f405b5272d20bf7c34fdc24273eb2729ee51dafd12bee5eb65104.
+Category | Target | A | B | C | Median | Pass votes | Result
+INT | >=9.2 | 9.5 | 9.5 | 9.4 | 9.5 | 3/3 | PASS
+RET | >=9.2 | 8.7 | 8.8 | 8.7 | 8.7 | 0/3 | FAIL
+HTTP | >=9.2 | 9.0 | 9.0 | 9.0 | 9.0 | 0/3 | FAIL
+OPS | >=9.2 | 9.2 | 9.1 | 9.0 | 9.1 | 1/3 | FAIL
+DEL | >=9.2 | 9.1 | 9.4 | 9.3 | 9.3 | 2/3 | PASS
+
+Individual reviews (all high confidence in the plan, no UNVERIFIED grade)
+A: INT §1+3 supported path with exact setup keys still useful. RET §2 has incomplete classification and overflow behavior and underspecified HTTP-date coverage. HTTP §2 has good streaming and cleanup rules, but the complete body does not establish POST replay safety. OPS §2+3 passes with suggested pre-admission limits. DEL §4 needs test outcomes for unreadable / unknown hints and overflow, and live no-early-dispatch evidence.
+B: INT §1+3 clear workflow and timeout gate, suggested verified model limits. RET §2 leaves hinted unknown errors and overflow ambiguous. HTTP §2 has overlapping retained-429 and 504 outcomes on a retry's dispatched attempt. OPS §3 needs bounds prior to admission and idle shutdown. DEL §4 passes, suggests an HTTPS fixture with normal verification.
+C: INT §1+3 passes, suggested concrete model setup. RET §2 needs positive transient classification and defined hint clock origin/overflow. HTTP §2 needs precise handling of an error body that stalls or truncates during/after inspection. OPS §2+3 needs to cap unauthenticated/header/idle connections. DEL §4 passes with suggestions for an explicit adapter plus fake upstream and JSON-only socket coverage.
+
+Mandatory conditions: wiring, assumptions and phased delivery substantiated in §§1, 3, 4; delay sources and body/stream preservation covered in §2, but the boundary for safe POST replay was unresolved. Overall r1 failed. A's DEL dissent was addressed even though DEL passed by majority.
+
+Changes from r1 to r2
+- Require provider-backed evidence that a specific 429 class refused generation before it was applied. Explicitly protect unclassified, unreadable or oversized rate-limit errors and known terminal classes. Confirm the provider contract, limits, example response and schema during feasibility.
+- Specify HTTP-date forms and seconds anchoring, define the unrepresentable deadline state, simplify to one safe replay with a separate verified client-time budget and no early dispatch, and distinguish wait exhaustion from failures after dispatch.
+- Separate drain, relay, truncation and timeout outcomes. Bound unadmitted sockets and listener resources. Specify settings changes, stop cleanup and the exact VS Code configuration surface.
+- Add HTTPS and JSON-only wire cases, test both sides of the response-commit boundary and require actual no-early-replay evidence before claiming real-provider support.
+
+Round 2 — plan r2
+Frozen plan r2 sha256 cbded598c6f488028703488d0f3e5c26303e3095be5e1d05c5c4182898b4fc70.
+Category | Target | A | B | C | Median | Pass votes | Result
+INT | >=9.2 | 9.7 | 9.8 | 9.6 | 9.7 | 3/3 | PASS
+RET | >=9.2 | 9.6 | 9.6 | 9.5 | 9.6 | 3/3 | PASS
+HTTP | >=9.2 | 9.4 | 9.4 | 9.3 | 9.4 | 3/3 | PASS
+OPS | >=9.2 | 9.5 | 9.6 | 9.4 | 9.5 | 3/3 | PASS
+DEL | >=9.2 | 9.6 | 9.7 | 9.6 | 9.6 | 3/3 | PASS
+
+Individual reviews (all high confidence in the plan, no UNVERIFIED grade)
+A: all conditions met. Declare minimum VS Code version in the manifest (§3), publish the cooldown before releasing the next turn (§2), apply inactivity bounds to all relays (§2), clarify embedded credentials and the endpoint shown in status (§3), exercise client behavior after terminal errors (§4).
+B: all conditions met. Clarify cancellation during inspection (§2), confirm the 502/504 paths also cover an initial dispatched attempt (§2), limit status display to a safe endpoint (§3), and add explicit timeout cases (§4).
+C: all conditions met. Name model size settings (§1), cover non-429 relays and upstream auth challenges (§2–3), optionally test a call racing listener startup (§4). No grade depends on unrun provider checks.
+
+Changes from r2 to r3
+- Name model size keys and engines.vscode. Show only the loopback URL and validate the upstream endpoint.
+- Order cooldown publication before dispatch. Distinguish cancellation during inspection from cancellation after classification.
+- Apply post-commit timeout bounds to all relays and 502/504 to either dispatched attempt. Preserve upstream response challenges as response headers while removing client credentials from outbound upstream requests.
+- Extend clean-profile and socket-level acceptance to stalled ordinary errors, initial and retry transport/header failures, and client-initiated replacement requests.
+
+Round 3 — plan r3
+Frozen plan r3 sha256 caa2651328e9f843c2489ee5d7e8ec07b176f1f55178abc8be51b1f55bf7d46f.
+Category | Target | A | B | C | Median | Pass votes | Result
+INT | >=9.2 | 9.9 | 10.0 | 9.7 | 9.9 | 3/3 | PASS
+RET | >=9.2 | 9.8 | 9.8 | 9.6 | 9.8 | 3/3 | PASS
+HTTP | >=9.2 | 9.5 | 9.5 | 9.6 | 9.5 | 3/3 | PASS
+OPS | >=9.2 | 9.7 | 9.7 | 9.6 | 9.7 | 3/3 | PASS
+DEL | >=9.2 | 9.8 | 9.8 | 9.7 | 9.8 | 3/3 | PASS
+
+Individual reviews (all high confidence in the plan, no UNVERIFIED grade)
+A: Local integration and first gate are complete (§§1, 3). Retry timing, positive eligibility and cooldown are clear (§2). Name the Via header and verify reserve at dispatch (§2). Use manifest configuration scopes and explicitly exercise cancellation on both sides of cooldown publication (§§3–4).
+B: Full integration walkthrough and go/no-go criteria (§§1, 3). The RET findings cover each delay input, over-budget behavior and cooldown publication (§2). Add the Via header, verify Node's short-timeout check interval, and exercise both classification cancellation timings (§§2, 4). All three test layers have observable acceptance (§4).
+C: Exact local integration and timed streamed continuation (§§1, 3). Add a clean-profile call racing startup and test cancellation on both sides of cooldown publication (§4). Distinguish deliberate upstream pauses under backpressure from upstream inactivity (§2). Clarify whether Stop affects the next automatic startup (§3). Live support stays provisional (§4).
+
+Mandatory checks: all three verified all five conditions for r3. Wiring and scope are in §§1, 3. Retry eligibility and both input signals are in §2 and verified separately by the planned HTTPS fixture in §4. Replay and SSE preservation are in §2 and asserted in §4. The phased plan and VSIX handoff are in §§1–4. Provider identity, error contract, and client timeout remain explicitly gated in §§1, 4. No category was unverified.
+
+Disposition: Plan r3 passes the approved rubric. Highest-priority implementation note: append the gateway’s pseudonymous Via entry to forwarded upstream requests and assert it in the HTTPS fixture, as required by RFC 9110 §7.6.3. https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.3
+Add a targeted cancellation test while inspecting a 429 and immediately after cooldown publication. Keep the write-stall timer responsible for deliberate pauses due to backpressure. Specify Stop versus automatic startup, verify Node observes the planned connection timeout lengths, and test a call during startup. These open implementation details did not prevent plan acceptance.
+
+Approved rubric v2 (frozen text follows)
+VS Code rate-limit proxy delivery plan, Council rubric v2
+
+Task: Produce an engineering delivery plan for a new, intentionally basic VS Code extension wrapping a local HTTP reverse proxy. It should prevent a transient provider tokens-per-minute throttle from needlessly ending work by honoring the provider's Retry-After header or JSON seconds field. User requested a high standard and Council grading. Audience: repository owner and future implementer. The provider, harness, error schema and installed VS Code version were not supplied, and the repository has no implementation. Grade the completeness and correctness of the plan. Setup validation against the actual provider and real VS Code is a planned acceptance gate; no prototype or measured product behavior is available.
+
+Evidence: Read the same frozen plan text from the path announced for each round. Inspect referenced official VS Code documentation and HTTP standard where necessary, walk the decision table and failure scenarios, and trace the planned test and release gates. The plan should identify assumptions and provide a first milestone that can falsify them before building the extension. Mandatory conditions: user-visible VS Code wiring and extension scope; honor both specified delay signals for transient throttling with explicit retry semantics; preserve the request/stream; provide phased implementation, tests, installable release and acceptance criteria; avoid presenting unsupplied provider facts or unrun validation as established.
+
+All criteria use a target of >= 9.2/10 and one decimal place. Council: 3 members, gpt-6.2-sol, high reasoning effort. Rubric approval and each category pass both need 2/3; grade is median and a required UNVERIFIED assessment prevents passing the category. Same round must pass all categories and mandatory conditions. Anchors: score 8 for a plausible plan with a meaningful gap, 9 for a strong plan with a remaining minor concrete defect, 9.2 for the category anchor below, and 10 for a complete and precise plan within the stated v1 scope with no material deficiency observed.
+
+INT — Integration and scope. A supported desktop VS Code workflow is concrete down to model configuration and extension lifetime; provider/protocol/harness assumptions, compatibility checks and the gate for retries long enough to be useful are explicit.
+RET — Retry logic. Eligibility, both input forms, precedence, remaining wait and attempt budgets, concurrent cooldown behavior and exhaustion can be walked without ambiguity for ordinary and adverse cases.
+HTTP — Transparency and lifecycle. The plan preserves requests and successful streaming and addresses cancellation, cleanup, and the response-commit boundary in a way that prevents unsafe replay or altered stream semantics.
+OPS — Local safety and usability. Listener and destination boundaries, credential handling, bounded resources, and concise user feedback/configuration/rollback are actionable and proportionate to a basic local extension.
+DEL — Delivery and verification. Work is ordered by dependencies with a feasible initial experiment, reproducible test cases and observable pass conditions for the central scenario and key failure modes, and an installable handoff with a release gate.
+
+Required review walkthroughs for v2:
+- INT: Check official VS Code docs for client wiring and extension layout, and follow the intended route from activation through disposal, including where loopback resolves. Gate on a provider-realistic 429 followed by a streamed completion in the intended client after a representative wait. A labeled protocol fixture is sufficient for the first milestone if real-provider compatibility is required before declaring support; if routing or waiting fails, state the stop/pivot decision.
+- RET and HTTP: Check the HTTP standard, then trace seconds header, HTTP-date, JSON-only, conflicting and missing/malformed signals, permanent and ambiguous 429s, delay beyond budget, overlapping requests and cancellation during wait. Identify cooldown scope and how retries are bounded; exhaustion cannot shorten a provider minimum. Trace pre-commit replay only with a complete request, stream success after retry and stream failure after commitment, upstream cancellation and terminal responses. Check for observable timing, attempt counts or evidence of no replay.
+- DEL: Distinguish deterministic simulated acceptance from live-client and real-provider compatibility verification. Each has observable success criteria and explicit disposition for failed gates.
+
+An omitted or ambiguous plan detail is a score deficiency. UNVERIFIED is for essential evidence of the submitted plan a reviewer cannot inspect or substantiate; identify it explicitly. One required UNVERIFIED assessment leaves a category incomplete. Future build validation and unknown provider/client facts do not trigger UNVERIFIED when the plan labels assumptions and defines how to settle them. Reviewers report each mandatory condition with evidence; the facilitator validates the facts in the common artifact. Any demonstrated mandatory failure blocks acceptance regardless of the vote.

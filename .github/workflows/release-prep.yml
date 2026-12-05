@@ -1,0 +1,40 @@
+name: Release prep
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version (for example 0.1.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  prep:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+      - name: Prepare version and changelog
+        id: prep
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: node scripts/release-prep.mjs "$RELEASE_VERSION"
+      - name: Create pull request
+        uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7
+        with:
+          commit-message: "chore(release): prepare v${{ steps.prep.outputs.version }}"
+          branch: "release/v${{ steps.prep.outputs.version }}"
+          title: "Release prep: v${{ steps.prep.outputs.version }}"
+          body: |
+            Bumps the extension version and finalizes CHANGELOG.md.
+
+            Review and merge this PR, then push the matching v${{ steps.prep.outputs.version }} tag to build a pre-release VSIX.

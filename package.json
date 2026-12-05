@@ -1,0 +1,160 @@
+{
+  "name": "ai-rate-limit-proxy",
+  "displayName": "AI Rate Limit Proxy",
+  "description": "Wait for verified upstream rate limits and resume VS Code Chat streams.",
+  "version": "0.1.0",
+  "publisher": "jo-hemphill",
+  "private": true,
+  "engines": {
+    "vscode": "^1.148.0",
+    "node": ">=22"
+  },
+  "categories": [
+    "AI"
+  ],
+  "extensionKind": [
+    "ui"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "rateLimitProxy.configure",
+        "title": "Configure",
+        "category": "AI Rate Limit Proxy"
+      },
+      {
+        "command": "rateLimitProxy.start",
+        "title": "Start",
+        "category": "AI Rate Limit Proxy"
+      },
+      {
+        "command": "rateLimitProxy.stop",
+        "title": "Stop",
+        "category": "AI Rate Limit Proxy"
+      },
+      {
+        "command": "rateLimitProxy.cancelPendingRetries",
+        "title": "Cancel Pending Retries",
+        "category": "AI Rate Limit Proxy"
+      },
+      {
+        "command": "rateLimitProxy.copyEndpoint",
+        "title": "Copy Local Endpoint",
+        "category": "AI Rate Limit Proxy"
+      },
+      {
+        "command": "rateLimitProxy.copyKey",
+        "title": "Copy Local API Key",
+        "category": "AI Rate Limit Proxy"
+      },
+      {
+        "command": "rateLimitProxy.showOutput",
+        "title": "Show Status and Logs",
+        "category": "AI Rate Limit Proxy"
+      }
+    ],
+    "configuration": {
+      "title": "AI Rate Limit Proxy",
+      "properties": {
+        "rateLimitProxy.upstreamUrl": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Full HTTPS Chat Completions URL. Run Configure to bind an API key to a changed URL."
+        },
+        "rateLimitProxy.upstreamAuth": {
+          "type": "string",
+          "enum": [
+            "bearer",
+            "api-key",
+            "x-api-key"
+          ],
+          "default": "bearer",
+          "scope": "application",
+          "description": "Authentication header used for the configured upstream."
+        },
+        "rateLimitProxy.port": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 65535,
+          "default": 17861,
+          "scope": "application",
+          "description": "Local loopback port. Restart the proxy after changing this setting."
+        },
+        "rateLimitProxy.transientCodes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true,
+          "default": [],
+          "scope": "application",
+          "description": "Exact provider error.code or error.type values that guarantee the 429 was a transient rejection before generation. Use only documented provider values."
+        },
+        "rateLimitProxy.terminalCodes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true,
+          "default": [],
+          "scope": "application",
+          "description": "Additional exact provider error.code or error.type values that suppress a retry even when a transient code or delay is present."
+        },
+        "rateLimitProxy.jsonSecondsPath": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Exact dot-separated path to a verified numeric seconds field, for example error.retry_after_seconds. Leave blank if the provider does not document one."
+        },
+        "rateLimitProxy.trustJsonSeconds429": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Enable only if the exact configured JSON seconds field itself guarantees a transient rejection before generation. Recognized terminal codes still take precedence."
+        },
+        "rateLimitProxy.trustHeaderOnly429": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Enable only if the provider guarantees that a 429 with a valid Retry-After header refused generation before processing. Recognized terminal codes still take precedence."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "pnpm run compile",
+    "test": "pnpm build && node --test test/*.test.cjs scripts/*.test.mjs",
+    "test:vscode": "pnpm build && node test/vscode-run.cjs",
+    "package": "pnpm build && node -e \"require('node:fs').mkdirSync('artifacts', { recursive: true })\" && vsce package --no-dependencies --skip-license --githubBranch latest --out artifacts/ai-rate-limit-proxy.vsix",
+    "compile": "tsc -p tsconfig.json",
+    "lint": "tsc -p tsconfig.json --noEmit",
+    "package:pre-release": "pnpm run package --pre-release",
+    "release:prep": "node scripts/release-prep.mjs",
+    "release:notes": "node scripts/release-notes.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "@types/vscode": "1.146.0",
+    "@vscode/test-electron": "3.1.0",
+    "@vscode/vsce": "4.1.1",
+    "typescript": "5.9.3"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/josh-hemphill/vscode-ai-rate-limit-proxy.git"
+  },
+  "packageManager": "pnpm@11.5.0"
+}

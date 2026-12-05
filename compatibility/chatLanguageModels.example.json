@@ -1,0 +1,21 @@
+[
+  {
+    "name": "429 compatibility fixture",
+    "vendor": "customendpoint",
+    "apiKey": "compatibility-fixture-local-only",
+    "apiType": "chat-completions",
+    "models": [
+      {
+        "id": "compat-429",
+        "name": "429 Compatibility Fixture",
+        "url": "http://127.0.0.1:17861/v1/chat/completions",
+        "toolCalling": true,
+        "contextWindow": 65536,
+        "maxOutputTokens": 2048,
+        "requestHeaders": {
+          "X-Fixture-Key": "compatibility-fixture-local-only"
+        }
+      }
+    ]
+  }
+]

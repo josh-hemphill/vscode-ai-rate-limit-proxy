@@ -1,0 +1,48 @@
+VS Code agent wait-and-resume compatibility results
+
+Run on December 4, 2026 local time
+VS Code desktop 1.148.0 (661626d0e72f97806550790a98fb87116c9db825)
+Bundled GitHub Copilot Chat 0.76.0, Copilot harness in the Chat view, Agent mode
+OpenAI-compatible Chat Completions, isolated Linux profile and mock provider
+
+The server measures the interval from the scripted 429 to the next upstream
+POST with a monotonic clock. UI observations come from the actual VS Code
+Chat response. All logged case identifiers and file contents are synthetic.
+
+COMPAT_3_HEADER_C (HEADER, advertised 3 s)
+  First retry after 3.012 s. Both generation attempt bodies had matching SHA-256.
+  Two attempts for the throttled generation, then one new generation with the verified sentinel tool result.
+  The active VS Code turn displayed the resumed text, file read, and final text in manual snapshots.
+
+COMPAT_60_JSON_A (JSON, advertised 60 s)
+  First retry after 60.005 s. Both generation attempt bodies had matching SHA-256.
+  Two attempts for the throttled generation, then one new generation with the verified sentinel tool result.
+  First text visible while active, 2.136 s before the first stream ended.
+  UI showed one prompt, one read, and completion 64.590 s after the 429.
+
+COMPAT_90_HEADER_A (HEADER, advertised 90 s)
+  First retry after 90.003 s. Both generation attempt bodies had matching SHA-256.
+  Two attempts for the throttled generation, then one new generation with the verified sentinel tool result.
+  First text visible while active, 2.092 s before the first stream ended.
+  UI showed one prompt, one read, and completion 94.624 s after the 429.
+
+COMPAT_30_HEADER_CONTROL (HEADER, advertised 30 s)
+  First retry after 0.517 s. Both generation attempt bodies had matching SHA-256.
+  Two attempts for the throttled generation, then one new generation with the verified sentinel tool result.
+  First text visible while active, 2.031 s before the first stream ended.
+  UI showed one prompt, one read, and completion 5.051 s after the 429.
+
+The direct control used the same mock upstream, with the local adapter
+bypassed in a second isolated profile. The mock always allowed attempt 2,
+so the control measures the client retry delay, not whether a provider
+would accept that early retry.
+
+The initial model setup produced an auth mismatch through this agent
+harness. An explicit model requestHeaders entry with X-Fixture-Key sent
+the fixture key successfully. Production should verify explicit
+agent-to-proxy authentication using a secret input.
+
+This verifies the tested desktop Copilot agent path with the fixture.
+The JSON field is synthetic, the real upstream provider's error contract
+is unverified, and the longest passing delay is a lower bound rather than
+a measurement of the client timeout.
