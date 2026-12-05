@@ -35,8 +35,11 @@ and namespace.
 | `VSIX_SIGNING_PFX_BASE64` | Optional base64-encoded PFX certificate |
 | `VSIX_SIGNING_PFX_PASSWORD` | Passphrase required when the optional PFX is used |
 
-Set the repository Actions variable `PUBLISH_REGISTRIES` to `true` after both
-registry credentials are configured. The workflow uses optional PFX signing
+Declare the approved distribution license in `package.json` for Open VSX.
+Include the corresponding `LICENSE` file when the license calls for it.
+The [Open VSX licensing FAQ](https://www.eclipse.org/legal/open-vsx-registry-faq/#licensing)
+describes this requirement. Set `PUBLISH_REGISTRIES` to `true` after
+the license and both registry credentials are configured. The workflow uses optional PFX signing
 for the Marketplace publish. GitHub and Open VSX receive the packaged VSIX.
 Use environment-level secrets. Keep publisher credentials out of Git.
 

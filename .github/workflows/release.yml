@@ -61,6 +61,15 @@ jobs:
           path: artifacts
       - run: pnpm install --frozen-lockfile
       - run: unzip -t artifacts/ai-rate-limit-proxy.vsix
+      - name: Check the Open VSX distribution license
+        run: |
+          unzip -p artifacts/ai-rate-limit-proxy.vsix extension/package.json | node -e '
+            const license = JSON.parse(require("node:fs").readFileSync(0, "utf8")).license;
+            if (typeof license !== "string" || !license.trim() || license === "UNLICENSED") {
+              console.error("Declare the approved distribution license in package.json before publishing.");
+              process.exit(1);
+            }
+          '
       - name: Check publishing credentials
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
