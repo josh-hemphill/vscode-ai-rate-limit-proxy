@@ -46,6 +46,6 @@ pnpm package
 
 The extension-host smoke uses VS Code 1.148.0 by default and needs a display. Use Xvfb on headless Linux.
 
-The local package is written to `artifacts/ai-rate-limit-proxy.vsix` under the publisher ID `jo-hemphill.ai-rate-limit-proxy`. The tests exercise the production proxy over HTTPS. The repository’s compatibility fixture also covers the underlying VS Code client behavior.
+The local package is written to `artifacts/ai-rate-limit-proxy.vsix` under the publisher ID `jo-hemphill.ai-rate-limit-proxy`. The tests exercise the production proxy over HTTPS. Use the [compatibility fixture](compatibility/README.txt) to test wait-and-resume behavior in the VS Code client.
 
 See [Publishing](docs/PUBLISHING.md) for release preparation and registry setup.
