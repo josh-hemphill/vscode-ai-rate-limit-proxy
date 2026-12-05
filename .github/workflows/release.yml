@@ -43,7 +43,34 @@ jobs:
           fail_on_unmatched_files: true
           prerelease: true
 
-  publish-registries:
+  publish-marketplace:
+    if: vars.PUBLISH_REGISTRIES == 'true'
+    needs: package-vsix
+    runs-on: ubuntu-latest
+    environment: marketplace
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: pnpm/action-setup@f53f5227a9e83886ab598c617f3c170fab62f0d3 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+          cache: pnpm
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: vsix
+          path: artifacts
+      - run: pnpm install --frozen-lockfile
+      - run: unzip -t artifacts/ai-rate-limit-proxy.vsix
+      - name: Publish to Visual Studio Marketplace
+        env:
+          VSIX_SIGNING_PFX_BASE64: ${{ secrets.VSIX_SIGNING_PFX_BASE64 }}
+          VSIX_SIGNING_PFX_PASSWORD: ${{ secrets.VSIX_SIGNING_PFX_PASSWORD }}
+        run: bash scripts/publish-marketplace.sh artifacts/ai-rate-limit-proxy.vsix
+
+  publish-open-vsx:
     if: vars.PUBLISH_REGISTRIES == 'true'
     needs: package-vsix
     runs-on: ubuntu-latest
@@ -59,7 +86,6 @@ jobs:
         with:
           name: vsix
           path: artifacts
-      - run: pnpm install --frozen-lockfile
       - run: unzip -t artifacts/ai-rate-limit-proxy.vsix
       - name: Check the Open VSX distribution license
         run: |
@@ -70,19 +96,6 @@ jobs:
               process.exit(1);
             }
           '
-      - name: Check publishing credentials
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-          OVSX_PAT: ${{ secrets.OVSX_PAT }}
-        run: |
-          : "${VSCE_PAT:?Configure VSCE_PAT in the marketplace environment}"
-          : "${OVSX_PAT:?Configure OVSX_PAT in the marketplace environment}"
-      - name: Publish to Visual Studio Marketplace
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-          VSIX_SIGNING_PFX_BASE64: ${{ secrets.VSIX_SIGNING_PFX_BASE64 }}
-          VSIX_SIGNING_PFX_PASSWORD: ${{ secrets.VSIX_SIGNING_PFX_PASSWORD }}
-        run: bash scripts/publish-marketplace.sh artifacts/ai-rate-limit-proxy.vsix
       - name: Publish to Open VSX
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}

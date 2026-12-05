@@ -4,9 +4,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 vsix="${1:-$root/artifacts/ai-rate-limit-proxy.vsix}"
 [[ -f "$vsix" ]] || { printf 'VSIX not found: %s\n' "$vsix" >&2; exit 1; }
-: "${VSCE_PAT:?Set VSCE_PAT in the marketplace environment}"
-
-args=(publish --packagePath "$vsix" --pre-release)
+args=(publish --packagePath "$vsix" --pre-release --oidc)
 if [[ -n "${VSIX_SIGNING_PFX_BASE64:-}" ]]; then
   : "${VSIX_SIGNING_PFX_PASSWORD:?Set VSIX_SIGNING_PFX_PASSWORD to enable signing}"
   signing_dir="$(mktemp -d)"

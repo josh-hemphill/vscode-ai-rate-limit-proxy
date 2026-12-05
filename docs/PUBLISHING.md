@@ -24,24 +24,26 @@ check on the minimum supported version and stable.
 
 ## Enable registry publishing
 
-Publishing is initially disabled. In the GitHub repository's **marketplace**
-environment, configure two secrets with access to the `jo-hemphill` publisher
-and namespace.
+Set the repository Actions variable `PUBLISH_REGISTRIES` to `true` to publish
+tagged releases to both registries. The jobs run independently and use the
+same VSIX attached to the GitHub pre-release.
 
-| Secret | Purpose |
-| --- | --- |
-| `VSCE_PAT` | Visual Studio Marketplace token with Marketplace Manage scope |
-| `OVSX_PAT` | Open VSX publishing token |
-| `VSIX_SIGNING_PFX_BASE64` | Optional base64-encoded PFX certificate |
-| `VSIX_SIGNING_PFX_PASSWORD` | Passphrase required when the optional PFX is used |
+### Visual Studio Marketplace
 
-Declare the approved distribution license in `package.json` for Open VSX.
-Include the corresponding `LICENSE` file when the license calls for it.
-The [Open VSX licensing FAQ](https://www.eclipse.org/legal/open-vsx-registry-faq/#licensing)
-describes this requirement. Set `PUBLISH_REGISTRIES` to `true` after
-the license and both registry credentials are configured. The workflow uses optional PFX signing
-for the Marketplace publish. GitHub and Open VSX receive the packaged VSIX.
-Use environment-level secrets. Keep publisher credentials out of Git.
+Configure Trusted Publishing for publisher `jo-hemphill` with repository owner
+`josh-hemphill`, repository `vscode-ai-rate-limit-proxy`, workflow
+`release.yml`, and environment `marketplace`. The workflow uses
+`vsce publish --oidc` with GitHub's `id-token: write` permission. See the
+[Marketplace instructions](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#publish-with-github-actions-and-trusted-publishing).
+
+To use optional PFX signing, add `VSIX_SIGNING_PFX_BASE64` and
+`VSIX_SIGNING_PFX_PASSWORD` to the `marketplace` environment.
+
+### Open VSX
+
+Set the GitHub Actions secret `OVSX_PAT` at the repository level or in the
+`marketplace` environment. It must have publishing access to the
+`jo-hemphill` namespace. The VSIX carries the project's MIT license.
 
 ## Local package
 

@@ -4,6 +4,7 @@
   "description": "Wait for verified upstream rate limits and resume VS Code Chat streams.",
   "version": "0.1.0",
   "publisher": "jo-hemphill",
+  "license": "MIT",
   "private": true,
   "engines": {
     "vscode": "^1.148.0",
@@ -138,7 +139,7 @@
     "build": "pnpm run compile",
     "test": "pnpm build && node --test test/*.test.cjs scripts/*.test.mjs",
     "test:vscode": "pnpm build && node test/vscode-run.cjs",
-    "package": "pnpm build && node -e \"require('node:fs').mkdirSync('artifacts', { recursive: true })\" && vsce package --no-dependencies --skip-license --githubBranch latest --out artifacts/ai-rate-limit-proxy.vsix",
+    "package": "pnpm build && node -e \"require('node:fs').mkdirSync('artifacts', { recursive: true })\" && vsce package --no-dependencies --githubBranch latest --out artifacts/ai-rate-limit-proxy.vsix",
     "compile": "tsc -p tsconfig.json",
     "lint": "tsc -p tsconfig.json --noEmit",
     "package:pre-release": "pnpm run package --pre-release",
