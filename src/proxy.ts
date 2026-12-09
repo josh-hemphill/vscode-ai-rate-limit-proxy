@@ -15,7 +15,7 @@ export const localKeyHeader = 'x-rate-limit-proxy-key';
 
 export type ProxyEvent =
   | { readonly kind: 'cooldown'; readonly waitMs: number }
-  | { readonly kind: 'replay' | 'cancelled' }
+  | { readonly kind: 'replay' | 'cancelled' | 'stream-error' }
   | { readonly kind: 'response'; readonly status: number; readonly source: 'upstream' }
   | { readonly kind: 'response'; readonly status: number; readonly source: 'local'; readonly detail: string };
 
@@ -451,8 +451,9 @@ export async function startProxy(config: ProxyConfig, options: StartOptions = {}
         const failure = error instanceof ProxyFailure ? error : new ProxyFailure(502, 'Proxy request failed.');
         rejectLocal(failure, request.complete ? {} : closeEarly);
         await finishWrite();
-      } else if (!response.destroyed) {
-        response.destroy();
+      } else {
+        if (!lifetime.aborted && response.headersSent) event({ kind: 'stream-error' });
+        if (!response.destroyed) response.destroy();
       }
     } finally {
       headerTimer.clear();

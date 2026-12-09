@@ -473,7 +473,7 @@ test('upload timeout with valid headers returns 408 and releases admission witho
 
 test('headers-only committed failure and a client disconnect during streaming close upstream without replay', async (t) => {
   let closed;
-  const { proxy, attempts } = await setup(t, (_req, res, count) => {
+  const { proxy, attempts, events } = await setup(t, (_req, res, count) => {
     res.writeHead(200, { 'content-type': 'text/event-stream', 'content-length': '100' });
     res.flushHeaders();
     if (count === 1) setTimeout(() => res.destroy(), 45);
@@ -485,10 +485,13 @@ test('headers-only committed failure and a client disconnect during streaming cl
   let committed;
   await assert.rejects(begin(proxy.endpoint, { onHeaders: (response) => { committed = response.statusCode; } }).result);
   assert.equal(committed, 200);
+  assert.equal(events.filter(({ kind }) => kind === 'stream-error').length, 1);
   const client = begin(proxy.endpoint, { onChunk: () => client.cancel() });
   await assert.rejects(client.result);
   await until(() => closed);
   assert.equal(attempts.length, 2);
+  assert.equal(events.filter(({ kind }) => kind === 'stream-error').length, 1);
+  assert.equal(events.filter(({ kind }) => kind === 'cancelled').length, 1);
 });
 
 test('a downstream socket that stops reading expires its write stall and releases proxy admission', async (t) => {

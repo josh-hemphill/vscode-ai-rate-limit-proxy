@@ -10,6 +10,8 @@ export function describeProxyEvent(event: ProxyEvent): string {
       return 'Replaying request after cooldown.';
     case 'cancelled':
       return 'Client cancelled the request.';
+    case 'stream-error':
+      return 'Proxy response stream ended before completion.';
     case 'response':
       if (event.source === 'local') return `Proxy HTTP ${event.status}. ${event.detail}`;
       if (event.status === 401 || event.status === 403) {
