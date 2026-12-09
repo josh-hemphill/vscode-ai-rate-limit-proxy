@@ -137,6 +137,7 @@
   },
   "scripts": {
     "build": "pnpm run compile",
+    "proxy": "pnpm build && node --env-file-if-exists=.env.proxy out/cli.js",
     "test": "pnpm build && node --test test/*.test.cjs scripts/*.test.mjs",
     "test:vscode": "pnpm build && node test/vscode-run.cjs",
     "package": "pnpm build && node -e \"require('node:fs').mkdirSync('artifacts', { recursive: true })\" && vsce package --no-dependencies --githubBranch latest --out artifacts/ai-rate-limit-proxy.vsix",

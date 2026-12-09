@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import * as vscode from 'vscode';
 import { loopback, route, startProxy, upstreamHeader, validateUpstream } from './proxy';
+import { describeProxyEvent } from './logging';
 import type { ProxyConfig, ProxyEvent, RunningProxy } from './proxy';
 
 const namespace = 'rateLimitProxy';
@@ -182,20 +183,12 @@ export function activate(context: vscode.ExtensionContext): void {
 
   function report(event: ProxyEvent): void {
     if (event.kind === 'cooldown') {
-      const wait = event.waitMs!;
+      const wait = event.waitMs;
       waitUntil = Math.max(waitUntil, performance.now() + wait);
-      output.info(Number.isFinite(wait) ? `Upstream 429. Cooldown ${Math.ceil(wait / 1000)}s.` : 'Upstream 429. Cooldown exceeds the supported range.');
       updateStatus();
       if (Number.isFinite(waitUntil)) ticker ??= setInterval(updateStatus, 1000);
-    } else if (event.kind === 'replay') {
-      output.info('Replaying request after cooldown.');
-    } else if (event.kind === 'cancelled') {
-      output.info('Client cancelled the request.');
-    } else if (event.status === 401 || event.status === 403) {
-      output.info(`Upstream authentication failed (HTTP ${event.status}). Check the API key and upstream authentication mode.`);
-    } else if (event.status !== undefined) {
-      output.info(`Returning HTTP ${event.status}.`);
     }
+    output.info(describeProxyEvent(event));
   }
 
   async function start(): Promise<void> {

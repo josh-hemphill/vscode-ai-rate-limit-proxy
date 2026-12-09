@@ -10,13 +10,7 @@ Use desktop VS Code 1.148 or later and a trusted local workspace. The tested cli
 2. Run **AI Rate Limit Proxy: Configure**. Enter the provider's full HTTPS Chat Completions URL and API key. Select the provider's authentication header. The key is stored in VS Code SecretStorage and bound to that URL.
 3. Open the extension settings. Set **Transient Codes** to the exact documented `error.code` or `error.type` values that mean the provider refused this generation before processing. Add any provider-specific quota or other unrecoverable codes to **Terminal Codes**. If the response includes a numeric seconds field, set **JSON Seconds Path** to its exact path, such as `error.retry_after_seconds` if your provider defines that field. See the [retry rules](#retry-rules).
 4. Run **AI Rate Limit Proxy: Start** and **AI Rate Limit Proxy: Copy Local API Key**. In **Chat: Manage Language Models**, add a **Custom Endpoint** provider, choose **Chat Completions**, and enter the copied **local** key through the API key prompt. Keep the generated `apiKey` secret input in `chatLanguageModels.json`.
-5. Set the model URL to `http://127.0.0.1:17861/v1/chat/completions`, or paste the URL from **Copy Local Endpoint** if you changed the port. Add the explicit request header below to the model entry. Keep its actual model ID and token limits. Set `toolCalling` only for a model that supports tools.
-
-   ```json
-   "requestHeaders": {
-     "X-Rate-Limit-Proxy-Key": "${apiKey}"
-   }
-   ```
+5. Set the model URL to `http://127.0.0.1:17861/v1/chat/completions`, or paste the URL from **Copy Local Endpoint** if you changed the port. VS Code sends the configured key as a bearer token. If you followed the earlier setup instructions, remove the `X-Rate-Limit-Proxy-Key` entry from the model’s `requestHeaders`. Keep the actual model ID and token limits. Set `toolCalling` only for a model that supports tools.
 
 6. Select the model in Chat's picker. For the Copilot harness, enable `chat.agentHost.byokModels.enabled` if required by your VS Code configuration. Choose a model with tools to use Agent mode. Organization policy may restrict BYOK.
 
@@ -32,6 +26,30 @@ The extension status item shows the connection and any cooldown. It opens the **
 - A closed client connection cancels the pending retry or active stream. The tested Copilot Agent can keep the HTTP connection open after you cancel the turn in Chat. In that case, run **AI Rate Limit Proxy: Cancel Pending Retries** after cancelling the turn. This returns the held 429 to the client and preserves the provider cooldown. Connections lost after response headers have been sent are surfaced as stream failures without replay.
 
 Keep upstream credentials in **Configure** and put only routing parameters, such as an API version, in the configured URL. The proxy uses normal HTTPS certificate verification. The listener accepts only the local key on the one Chat Completions route. The provider error schema and supported wait window should be verified against the intended account and model. The packaged tests use a fixture.
+
+## Run the proxy from the repository
+
+Install dependencies with `pnpm install --frozen-lockfile` and create a `.env.proxy` file in the repo root. It is ignored by Git. Set the full HTTPS provider endpoint, the provider API key, and a separate random local key (for example, generate one with `openssl rand -hex 32`).
+
+```dotenv
+RATE_LIMIT_PROXY_UPSTREAM_URL=https://provider.example/v1/chat/completions
+RATE_LIMIT_PROXY_UPSTREAM_KEY=replace-with-provider-key
+RATE_LIMIT_PROXY_LOCAL_KEY=replace-with-random-local-key
+```
+
+Run `pnpm proxy` to build and start the loopback listener. Process environment variables override values from the file. Stop with Ctrl+C. If the extension is already listening, stop it or choose another port and update the client URL. Use the standalone local key in VS Code's Custom Endpoint API key prompt, or send it as `Authorization: Bearer <local-key>` from an HTTP client. The terminal identifies proxy-generated errors and upstream responses without logging keys, upstream URLs, or request and response bodies.
+
+| Optional variable | Default or format |
+| --- | --- |
+| `RATE_LIMIT_PROXY_PORT` | `17861` |
+| `RATE_LIMIT_PROXY_UPSTREAM_AUTH` | `bearer`, `api-key`, or `x-api-key` |
+| `RATE_LIMIT_PROXY_TRANSIENT_CODES` | JSON array, for example `'["tokens_busy"]'` |
+| `RATE_LIMIT_PROXY_TERMINAL_CODES` | JSON array, for example `'["quota_hold"]'` |
+| `RATE_LIMIT_PROXY_JSON_SECONDS_PATH` | Dot-separated path, for example `error.retry_after_seconds` |
+| `RATE_LIMIT_PROXY_TRUST_HEADER_ONLY_429` | `false` |
+| `RATE_LIMIT_PROXY_TRUST_JSON_SECONDS_429` | `false` |
+
+The CLI uses the same [retry rules](#retry-rules) as the extension and passes through 429s by default. For a local HTTPS test fixture, set `NODE_EXTRA_CA_CERTS` to the fixture certificate in your shell before running `pnpm proxy`. Node reads this setting at startup.
 
 ## Build and test
 

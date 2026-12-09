@@ -1,10 +1,11 @@
 const assert = require('node:assert/strict');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 const { once } = require('node:events');
 const { mkdtempSync, readFileSync, rmSync } = require('node:fs');
 const { request } = require('node:http');
 const { createServer } = require('node:https');
 const { connect } = require('node:net');
+const { createInterface } = require('node:readline');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { after, before, test } = require('node:test');
@@ -321,13 +322,19 @@ test('request capacity and stop clean up an active streamed response', async (t)
 });
 
 
-test('accepts a standard local bearer without forwarding it and rejects a conflicting explicit key', async (t) => {
+test('authenticates VS Code bearer and legacy custom headers without forwarding the local credential', async (t) => {
   const { proxy, attempts } = await setup(t, (_req, res) => res.end('ok'));
   const headers = { authorization: 'Bearer ' + localKey };
   assert.equal((await begin(proxy.endpoint, { auth: 'bad', headers }).result).status, 401);
   assert.equal((await begin(proxy.endpoint, { auth: null, headers }).result).status, 200);
-  assert.equal(attempts.length, 1);
-  assert.equal(attempts[0].headers.authorization, 'Bearer ' + upstreamKey);
+  assert.equal((await begin(proxy.endpoint, { auth: '${apiKey}', headers }).result).status, 200);
+  assert.equal((await begin(proxy.endpoint, { auth: '${apiKey}' }).result).status, 401);
+  assert.equal((await begin(proxy.endpoint, { auth: '${apiKey}', headers: { authorization: 'Bearer wrong' } }).result).status, 401);
+  assert.equal(attempts.length, 2);
+  for (const attempt of attempts) {
+    assert.equal(attempt.headers.authorization, 'Bearer ' + upstreamKey);
+    assert.equal(attempt.headers[localKeyHeader], undefined);
+  }
 });
 
 test('cancelling the original during 429 inspection or after classification neither replays nor clears a published cooldown', async (t) => {
@@ -529,4 +536,50 @@ test('a 429 that stalls after inspection timeout relays its headers, then aborts
   assert.equal(attempts.length, 1);
   assert.ok(!events.some(({ kind }) => kind === 'cooldown' || kind === 'replay'));
   assert.equal((await begin(proxy.endpoint).result).body.toString(), 'recovered');
+});
+
+
+test('standalone entry point starts the shared proxy, retries over HTTPS and handles shutdown', { timeout: 5000 }, async (t) => {
+  const { proxy, config, attempts } = await setup(t, (_req, res, count) => {
+    if (count === 1) throttled(res, { error: { code: 'tokens_busy', seconds: 0 } });
+    else if (count === 2) res.end('replayed');
+    else res.writeHead(401).end();
+  });
+  await proxy.stop();
+  const child = spawn(process.execPath, [path.resolve(__dirname, '../out/cli.js')], {
+    env: {
+      NODE_EXTRA_CA_CERTS: path.join(temp, 'cert.pem'),
+      RATE_LIMIT_PROXY_PORT: new URL(proxy.endpoint).port,
+      RATE_LIMIT_PROXY_UPSTREAM_URL: config.upstream,
+      RATE_LIMIT_PROXY_UPSTREAM_KEY: upstreamKey,
+      RATE_LIMIT_PROXY_LOCAL_KEY: localKey,
+      RATE_LIMIT_PROXY_TRANSIENT_CODES: '["tokens_busy"]',
+      RATE_LIMIT_PROXY_JSON_SECONDS_PATH: 'error.seconds',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const exit = once(child, 'close');
+  t.after(() => child.kill('SIGKILL'));
+  const lines = createInterface({ input: child.stdout });
+  const logs = [];
+  lines.on('line', (line) => logs.push(line));
+  const [ready] = await Promise.race([once(lines, 'line'), exit]);
+  assert.equal(ready, `Listening on ${proxy.endpoint}.`);
+  assert.equal((await begin(proxy.endpoint, { auth: 'wrong' }).result).status, 401);
+  const headers = { authorization: 'Bearer ' + localKey };
+  const valid = await begin(proxy.endpoint, { auth: null, headers }).result;
+  assert.equal(valid.status, 200);
+  assert.equal(valid.body.toString(), 'replayed');
+  assert.deepEqual(attempts[0].body, attempts[1].body);
+  assert.equal((await begin(proxy.endpoint, { auth: null, headers }).result).status, 401);
+  child.kill('SIGTERM');
+  const exitStatus = await exit;
+  if (process.platform !== 'win32') {
+    assert.deepEqual(exitStatus, [0, null]);
+    assert.ok(logs.includes('Stopped the proxy.'));
+  }
+  assert.ok(logs.some((line) => line.startsWith('Proxy HTTP 401.')));
+  assert.ok(logs.some((line) => line.startsWith('Upstream HTTP 401.')));
+  assert.ok(logs.includes('Replaying request after cooldown.'));
+  for (const secret of [localKey, upstreamKey, 'version=fixture']) assert.ok(!logs.join('\n').includes(secret));
 });
