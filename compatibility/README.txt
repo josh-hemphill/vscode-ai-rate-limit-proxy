@@ -22,8 +22,8 @@ with the same workspace, separate settings, and separate Copilot state.
 If needed, set chat.agentHost.byokModels.enabled to true in the isolated
 profile. Open Chat: Manage Language Models to load the fixture model. Select
 429 Compatibility Fixture in Chat, use Agent mode with the Copilot harness,
-and start each case in a fresh chat. The example uses a dummy fixture key and
-an explicit X-Fixture-Key header for the local test.
+and start each case in a fresh chat. The example uses a dummy fixture key
+with the Custom Endpoint's default bearer authentication.
 
 Submit one of these prompts per run.
 

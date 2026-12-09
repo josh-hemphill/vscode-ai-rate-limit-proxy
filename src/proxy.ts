@@ -13,11 +13,11 @@ export const loopback = '127.0.0.1';
 export const route = '/v1/chat/completions';
 export const localKeyHeader = 'x-rate-limit-proxy-key';
 
-export interface ProxyEvent {
-  readonly kind: 'cooldown' | 'replay' | 'response' | 'cancelled';
-  readonly waitMs?: number;
-  readonly status?: number;
-}
+export type ProxyEvent =
+  | { readonly kind: 'cooldown'; readonly waitMs: number }
+  | { readonly kind: 'replay' | 'cancelled' | 'stream-error' }
+  | { readonly kind: 'response'; readonly status: number; readonly source: 'upstream' }
+  | { readonly kind: 'response'; readonly status: number; readonly source: 'local'; readonly detail: string };
 
 export interface ProxyConfig {
   readonly port: number;
@@ -306,23 +306,28 @@ export async function startProxy(config: ProxyConfig, options: StartOptions = {}
 
   async function handle(request: IncomingMessage, response: ServerResponse, expectContinue: boolean): Promise<void> {
     const closeEarly = { connection: 'close' };
+    const rejectLocal = (failure: ProxyFailure, headers: OutgoingHttpHeaders = closeEarly) => {
+      event({ kind: 'response', status: failure.status, source: 'local', detail: failure.message });
+      sendFailure(response, failure, headers);
+    };
     if (request.headers.host !== `${loopback}:${port}` || request.url !== route) {
-      sendFailure(response, new ProxyFailure(404, 'Unknown proxy endpoint.'), closeEarly);
+      rejectLocal(new ProxyFailure(404, 'Unknown proxy endpoint.'));
       return;
     }
     if (request.method !== 'POST') {
-      sendFailure(response, new ProxyFailure(405, 'Only POST is supported.'), { ...closeEarly, allow: 'POST' });
+      rejectLocal(new ProxyFailure(405, 'Only POST is supported.'), { ...closeEarly, allow: 'POST' });
       return;
     }
     const explicitKey = request.headers[localKeyHeader];
     const bearer = /^Bearer ([^ ]+)$/i.exec(request.headers.authorization ?? '')?.[1];
-    if (!sameKey(explicitKey ?? bearer, key)) {
-      sendFailure(response, new ProxyFailure(401, 'Use the local proxy API key in the Custom Endpoint configuration.'), closeEarly);
+    // Some Custom Endpoint clients send the legacy custom header without interpolating it.
+    const suppliedKey = explicitKey === '${apiKey}' ? bearer : explicitKey ?? bearer;
+    if (!sameKey(suppliedKey, key)) {
+      rejectLocal(new ProxyFailure(401, 'Use the local proxy API key in the Custom Endpoint configuration.'));
       return;
     }
     if (active >= limits.requests) {
-      sendFailure(response, new ProxyFailure(503, 'Local proxy capacity is full.'), closeEarly);
-      event({ kind: 'response', status: 503 });
+      rejectLocal(new ProxyFailure(503, 'Local proxy capacity is full.'));
       return;
     }
 
@@ -340,7 +345,7 @@ export async function startProxy(config: ProxyConfig, options: StartOptions = {}
     const finishWrite = () => awaitWriteCompletion(response, lifetime, limits.writeStallMs);
     const return429 = (result: Buffered429) => {
       send429(response, result);
-      event({ kind: 'response', status: 429 });
+      event({ kind: 'response', status: 429, source: 'upstream' });
       return finishWrite();
     };
 
@@ -373,8 +378,7 @@ export async function startProxy(config: ProxyConfig, options: StartOptions = {}
           } else if (error.cooldownUntil !== undefined) {
             const remaining = Math.max(0, Math.ceil((error.cooldownUntil - now()) / 1000));
             const retryHeader: OutgoingHttpHeaders = Number.isFinite(remaining) ? { 'retry-after': String(remaining) } : {};
-            sendFailure(response, new ProxyFailure(429, 'Upstream cooldown exceeds this request’s wait budget.'), retryHeader);
-            event({ kind: 'response', status: 429 });
+            rejectLocal(new ProxyFailure(429, 'Upstream cooldown exceeds this request’s wait budget.'), retryHeader);
             await finishWrite();
           } else {
             throw new ProxyFailure(503, 'Local dispatch queue timed out.');
@@ -437,7 +441,7 @@ export async function startProxy(config: ProxyConfig, options: StartOptions = {}
         if (stream) {
           beforeResponse.throwIfAborted();
           headerTimer.clear();
-          event({ kind: 'response', status: upstream!.statusCode });
+          event({ kind: 'response', status: upstream!.statusCode!, source: 'upstream' });
           await relay(upstream!, stream.reader, response, stream.prefix, lifetime, limits);
           return;
         }
@@ -445,11 +449,11 @@ export async function startProxy(config: ProxyConfig, options: StartOptions = {}
     } catch (error) {
       if (!lifetime.aborted && !response.destroyed && !response.headersSent) {
         const failure = error instanceof ProxyFailure ? error : new ProxyFailure(502, 'Proxy request failed.');
-        event({ kind: 'response', status: failure.status });
-        sendFailure(response, failure, request.complete ? {} : closeEarly);
+        rejectLocal(failure, request.complete ? {} : closeEarly);
         await finishWrite();
-      } else if (!response.destroyed) {
-        response.destroy();
+      } else {
+        if (!lifetime.aborted && response.headersSent) event({ kind: 'stream-error' });
+        if (!response.destroyed) response.destroy();
       }
     } finally {
       headerTimer.clear();
