@@ -2,7 +2,7 @@
   "name": "ai-rate-limit-proxy",
   "displayName": "AI Rate Limit Proxy",
   "description": "Wait for verified upstream rate limits and resume VS Code Chat streams.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "jo-hemphill",
   "license": "MIT",
   "private": true,

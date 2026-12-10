@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-10
+
+- Fix local authentication when VS Code sends a valid bearer key alongside the legacy key template.
+- Add `pnpm proxy` to run the proxy directly from the repository.
+- Distinguish local errors, upstream responses, and interrupted streams in proxy logs.
+
+### Commits
+
+- Report interrupted streams and align the compatibility fixture
+- Fix VS Code proxy authentication and add a standalone runner
+- remove development review artifacts
+
 ## [0.1.0] - 2026-12-05
 
 - Local authenticated reverse proxy for a VS Code Chat Custom Endpoint.
