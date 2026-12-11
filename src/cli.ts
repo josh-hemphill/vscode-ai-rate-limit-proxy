@@ -21,14 +21,25 @@ function flag(env: NodeJS.ProcessEnv, name: string): boolean {
   throw new Error(`${name} must be true or false.`);
 }
 
+function readWaitBudget(env: NodeJS.ProcessEnv): number {
+  const name = 'RATE_LIMIT_PROXY_WAIT_BUDGET_SECONDS';
+  const raw = env[name];
+  if (raw === undefined) return defaultWaitBudgetSeconds;
+  if (!/^\d+$/.test(raw)) throw new Error(`${name} must use decimal digits for whole seconds.`);
+  try {
+    return validateWaitBudgetSeconds(Number(raw));
+  } catch (error) {
+    throw new Error(`${name}: ${(error as Error).message}`);
+  }
+}
+
 function readConfig(env: NodeJS.ProcessEnv): ProxyConfig {
   const portText = env.RATE_LIMIT_PROXY_PORT ?? '17861';
   const port = Number(portText);
   if (!/^\d+$/.test(portText) || port < 1024 || port > 65535) {
     throw new Error('RATE_LIMIT_PROXY_PORT must be an integer from 1024 to 65535.');
   }
-  const budget = env.RATE_LIMIT_PROXY_WAIT_BUDGET_SECONDS;
-  const waitBudgetSeconds = validateWaitBudgetSeconds(budget === undefined ? defaultWaitBudgetSeconds : Number(budget));
+  const waitBudgetSeconds = readWaitBudget(env);
   const upstream = validateUpstream(env.RATE_LIMIT_PROXY_UPSTREAM_URL ?? '').href;
   const auth = env.RATE_LIMIT_PROXY_UPSTREAM_AUTH ?? 'bearer';
   if (auth !== 'bearer' && auth !== 'api-key' && auth !== 'x-api-key') {

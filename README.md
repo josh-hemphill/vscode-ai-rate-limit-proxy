@@ -43,7 +43,7 @@ Run `pnpm proxy` to build and start the loopback listener. Process environment v
 | Optional variable | Default or format |
 | --- | --- |
 | `RATE_LIMIT_PROXY_PORT` | `17861` |
-| `RATE_LIMIT_PROXY_WAIT_BUDGET_SECONDS` | `80` |
+| `RATE_LIMIT_PROXY_WAIT_BUDGET_SECONDS` | `80`. Use decimal digits for whole seconds. |
 | `RATE_LIMIT_PROXY_UPSTREAM_AUTH` | `bearer`, `api-key`, or `x-api-key` |
 | `RATE_LIMIT_PROXY_TRANSIENT_CODES` | JSON array, for example `'["tokens_busy"]'` |
 | `RATE_LIMIT_PROXY_TERMINAL_CODES` | JSON array, for example `'["quota_hold"]'` |

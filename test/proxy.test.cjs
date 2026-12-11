@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { execFileSync, spawn } = require('node:child_process');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const { once } = require('node:events');
 const { mkdtempSync, readFileSync, rmSync } = require('node:fs');
 const { request } = require('node:http');
@@ -541,6 +541,19 @@ test('a 429 that stalls after inspection timeout relays its headers, then aborts
   assert.equal((await begin(proxy.endpoint).result).body.toString(), 'recovered');
 });
 
+
+test('standalone rejects malformed and out-of-range wait budgets before startup', () => {
+  const cli = path.resolve(__dirname, '../out/cli.js');
+  const name = 'RATE_LIMIT_PROXY_WAIT_BUDGET_SECONDS';
+  for (const value of ['', '0', '2147484', 'Infinity', '0x50', '8e1', '1.0000000000000001', '2147483.0000000001']) {
+    const result = spawnSync(process.execPath, [cli], {
+      env: { [name]: value },
+      encoding: 'utf8',
+    });
+    assert.equal(result.status, 1, value);
+    assert.match(result.stderr, new RegExp(`^${name}`), value);
+  }
+});
 
 test('standalone entry point starts the shared proxy, retries over HTTPS and handles shutdown', { timeout: 5000 }, async (t) => {
   const { proxy, config, attempts } = await setup(t, (_req, res, count) => {
