@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import * as vscode from 'vscode';
-import { loopback, route, startProxy, upstreamHeader, validateUpstream } from './proxy';
+import { loopback, route, startProxy, upstreamHeader, validateUpstream, validateWaitBudgetSeconds } from './proxy';
 import { describeProxyEvent } from './logging';
 import type { ProxyConfig, ProxyEvent, RunningProxy } from './proxy';
 
@@ -28,6 +28,14 @@ function configuredPort(): number {
   const port = userSetting<number>('port');
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new SetupError('Set an integer proxy port from 1024 to 65535.');
   return port;
+}
+
+function configuredWaitBudget(): number {
+  try {
+    return validateWaitBudgetSeconds(userSetting<unknown>('waitBudgetSeconds'));
+  } catch (error) {
+    throw new SetupError((error as Error).message);
+  }
 }
 
 function parseUrl(value: string): URL {
@@ -146,7 +154,7 @@ export function activate(context: vscode.ExtensionContext): void {
   status.command = namespace + '.showOutput';
   context.subscriptions.push(output, status);
 
-  let running: RunningProxy | undefined;
+  let running: { proxy: RunningProxy; localKey: string } | undefined;
   let waitUntil = 0;
   let ticker: NodeJS.Timeout | undefined;
   let queue = Promise.resolve();
@@ -173,7 +181,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const seconds = Math.ceil((waitUntil - performance.now()) / 1000);
     status.text = seconds === Infinity ? '$(clock) AI Proxy paused'
       : seconds > 0 ? `$(clock) AI Proxy ${seconds}s` : '$(plug) AI Proxy';
-    status.tooltip = seconds === Infinity ? 'Cooldown exceeds the supported range. Stop the proxy to reset it.' : running.endpoint;
+    status.tooltip = seconds === Infinity ? 'Cooldown exceeds the supported range. Stop the proxy to reset it.' : running.proxy.endpoint;
     status.show();
     if (seconds <= 0 || seconds === Infinity) {
       clearInterval(ticker);
@@ -201,15 +209,29 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!authChoices.some((choice) => choice.value === auth)) throw new SetupError('Select an upstream authentication mode.');
     const retry = readRetryPolicy();
     const port = configuredPort();
+    const waitBudgetSeconds = configuredWaitBudget();
+    const savedKey = await context.secrets.get(storedLocalKey);
+    const key = savedKey || randomBytes(32).toString('base64url');
+    let proxy: RunningProxy;
     try {
-      running = await startProxy({ port, upstream: endpoint, auth, upstreamKey: credential.key, localKey: await localKey(), retry }, { onEvent: report });
+      proxy = await startProxy({ port, upstream: endpoint, auth, upstreamKey: credential.key, localKey: key, retry, waitBudgetSeconds }, { onEvent: report });
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code === 'EADDRINUSE') {
         throw new SetupError(`Proxy port ${port} is in use. Stop the other listener or change the port and Custom Endpoint URL.`);
       }
       throw error;
     }
-    output.info(`Listening on ${running.endpoint}.`);
+    // Only persist a new key after acquiring the listener.
+    if (!savedKey) {
+      try {
+        await context.secrets.store(storedLocalKey, key);
+      } catch (error) {
+        await proxy.stop();
+        throw error;
+      }
+    }
+    running = { proxy, localKey: key };
+    output.info(`Listening on ${proxy.endpoint}.`);
     if (!retry.transientCodes.length && !retry.trustHeaderOnly429 && !retry.trustJsonSeconds429) {
       output.info('No provider retry rule configured. Upstream 429 responses are passed through.');
     }
@@ -217,7 +239,7 @@ export function activate(context: vscode.ExtensionContext): void {
   }
 
   async function stop(): Promise<void> {
-    const proxy = running;
+    const proxy = running?.proxy;
     running = undefined;
     waitUntil = 0;
     clearInterval(ticker);
@@ -255,7 +277,7 @@ export function activate(context: vscode.ExtensionContext): void {
     await context.globalState.update(autoStartKey, false);
   });
   register('cancelPendingRetries', async () => {
-    const count = running?.cancelPendingRetries() ?? 0;
+    const count = running?.proxy.cancelPendingRetries() ?? 0;
     const message = count
       ? `Cancelled ${count} pending proxy ${count === 1 ? 'retry' : 'retries'}.`
       : 'No proxy retries are waiting.';
@@ -263,13 +285,13 @@ export function activate(context: vscode.ExtensionContext): void {
     void vscode.window.showInformationMessage(message);
   });
   register('copyEndpoint', async () => {
-    const url = running?.endpoint ?? `http://${loopback}:${configuredPort()}${route}`;
+    const url = running?.proxy.endpoint ?? `http://${loopback}:${configuredPort()}${route}`;
     await vscode.env.clipboard.writeText(url);
     void vscode.window.showInformationMessage('Copied the proxy’s local endpoint.');
   });
   register('copyKey', async () => {
     if (!usableDesktop()) throw new SetupError('Use a trusted local desktop VS Code workspace.');
-    const key = await localKey();
+    const key = running?.localKey ?? await localKey();
     await vscode.env.clipboard.writeText(key);
     void vscode.window.showInformationMessage(`Copied the local key. Use it only in the proxy’s Custom Endpoint configuration.`);
   });

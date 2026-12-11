@@ -94,6 +94,14 @@
           "scope": "application",
           "description": "Local loopback port. Restart the proxy after changing this setting."
         },
+        "rateLimitProxy.waitBudgetSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483,
+          "default": 80,
+          "scope": "application",
+          "description": "Total time in seconds to wait for response headers, including any retry. Restart the proxy after changing this setting."
+        },
         "rateLimitProxy.transientCodes": {
           "type": "array",
           "items": {

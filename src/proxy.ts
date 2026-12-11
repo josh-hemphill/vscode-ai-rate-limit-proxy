@@ -12,6 +12,15 @@ import type { RetryPolicy } from './retry';
 export const loopback = '127.0.0.1';
 export const route = '/v1/chat/completions';
 export const localKeyHeader = 'x-rate-limit-proxy-key';
+export const defaultWaitBudgetSeconds = 80;
+const maxWaitBudgetSeconds = Math.floor(2_147_483_647 / 1000); // Node's maximum timer delay in milliseconds.
+
+export function validateWaitBudgetSeconds(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > maxWaitBudgetSeconds) {
+    throw new RangeError(`Set the wait budget to a whole number of seconds from 1 to ${maxWaitBudgetSeconds}.`);
+  }
+  return value;
+}
 
 export type ProxyEvent =
   | { readonly kind: 'cooldown'; readonly waitMs: number }
@@ -26,10 +35,11 @@ export interface ProxyConfig {
   readonly upstreamKey: string;
   readonly localKey: string;
   readonly retry: RetryPolicy;
+  readonly waitBudgetSeconds?: number;
 }
 
 const defaults = {
-  budgetMs: 80_000,
+  budgetMs: defaultWaitBudgetSeconds * 1000,
   responseReserveMs: 5_000,
   uploadMs: 10_000,
   inspectMs: 1_000,
@@ -284,7 +294,8 @@ export async function startProxy(config: ProxyConfig, options: StartOptions = {}
   const auth = upstreamHeader(config.auth, config.upstreamKey);
   const key = Buffer.from(config.localKey);
   if (!key.length) throw new Error('A local API key is required.');
-  const limits = { ...defaults, ...options.limits };
+  const budgetMs = validateWaitBudgetSeconds(config.waitBudgetSeconds ?? defaultWaitBudgetSeconds) * 1000;
+  const limits = { ...defaults, budgetMs, ...options.limits };
   const agent = new Agent({ keepAlive: true, maxSockets: limits.requests, ca: options.ca });
   const sockets = new Set<Socket>();
   const pendingRetries = new Set<AbortController>();

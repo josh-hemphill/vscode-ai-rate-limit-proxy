@@ -1,5 +1,5 @@
 import { describeProxyEvent } from './logging';
-import { startProxy, upstreamHeader, validateUpstream } from './proxy';
+import { defaultWaitBudgetSeconds, startProxy, upstreamHeader, validateUpstream, validateWaitBudgetSeconds } from './proxy';
 import type { ProxyConfig } from './proxy';
 
 function codeList(env: NodeJS.ProcessEnv, name: string): string[] {
@@ -21,12 +21,25 @@ function flag(env: NodeJS.ProcessEnv, name: string): boolean {
   throw new Error(`${name} must be true or false.`);
 }
 
+function readWaitBudget(env: NodeJS.ProcessEnv): number {
+  const name = 'RATE_LIMIT_PROXY_WAIT_BUDGET_SECONDS';
+  const raw = env[name];
+  if (raw === undefined) return defaultWaitBudgetSeconds;
+  if (!/^\d+$/.test(raw)) throw new Error(`${name} must use decimal digits for whole seconds.`);
+  try {
+    return validateWaitBudgetSeconds(Number(raw));
+  } catch (error) {
+    throw new Error(`${name}: ${(error as Error).message}`);
+  }
+}
+
 function readConfig(env: NodeJS.ProcessEnv): ProxyConfig {
   const portText = env.RATE_LIMIT_PROXY_PORT ?? '17861';
   const port = Number(portText);
   if (!/^\d+$/.test(portText) || port < 1024 || port > 65535) {
     throw new Error('RATE_LIMIT_PROXY_PORT must be an integer from 1024 to 65535.');
   }
+  const waitBudgetSeconds = readWaitBudget(env);
   const upstream = validateUpstream(env.RATE_LIMIT_PROXY_UPSTREAM_URL ?? '').href;
   const auth = env.RATE_LIMIT_PROXY_UPSTREAM_AUTH ?? 'bearer';
   if (auth !== 'bearer' && auth !== 'api-key' && auth !== 'x-api-key') {
@@ -44,7 +57,7 @@ function readConfig(env: NodeJS.ProcessEnv): ProxyConfig {
   const trustJsonSeconds429 = flag(env, 'RATE_LIMIT_PROXY_TRUST_JSON_SECONDS_429');
   if (trustJsonSeconds429 && !path) throw new Error('Set RATE_LIMIT_PROXY_JSON_SECONDS_PATH to trust JSON-only 429s.');
   return {
-    port, upstream, auth, upstreamKey, localKey,
+    port, upstream, auth, upstreamKey, localKey, waitBudgetSeconds,
     retry: {
       transientCodes: codeList(env, 'RATE_LIMIT_PROXY_TRANSIENT_CODES'),
       terminalCodes: codeList(env, 'RATE_LIMIT_PROXY_TERMINAL_CODES'),

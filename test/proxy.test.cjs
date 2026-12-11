@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { execFileSync, spawn } = require('node:child_process');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const { once } = require('node:events');
 const { mkdtempSync, readFileSync, rmSync } = require('node:fs');
 const { request } = require('node:http');
@@ -542,17 +542,32 @@ test('a 429 that stalls after inspection timeout relays its headers, then aborts
 });
 
 
+test('standalone rejects malformed and out-of-range wait budgets before startup', () => {
+  const cli = path.resolve(__dirname, '../out/cli.js');
+  const name = 'RATE_LIMIT_PROXY_WAIT_BUDGET_SECONDS';
+  for (const value of ['', '0', '2147484', 'Infinity', '0x50', '8e1', '1.0000000000000001', '2147483.0000000001']) {
+    const result = spawnSync(process.execPath, [cli], {
+      env: { [name]: value },
+      encoding: 'utf8',
+    });
+    assert.equal(result.status, 1, value);
+    assert.match(result.stderr, new RegExp(`^${name}`), value);
+  }
+});
+
 test('standalone entry point starts the shared proxy, retries over HTTPS and handles shutdown', { timeout: 5000 }, async (t) => {
   const { proxy, config, attempts } = await setup(t, (_req, res, count) => {
     if (count === 1) throttled(res, { error: { code: 'tokens_busy', seconds: 0 } });
     else if (count === 2) res.end('replayed');
-    else res.writeHead(401).end();
+    else if (count === 3) res.writeHead(401).end();
+    else throttled(res, { error: { code: 'tokens_busy', seconds: 2 } });
   });
   await proxy.stop();
   const child = spawn(process.execPath, [path.resolve(__dirname, '../out/cli.js')], {
     env: {
       NODE_EXTRA_CA_CERTS: path.join(temp, 'cert.pem'),
       RATE_LIMIT_PROXY_PORT: new URL(proxy.endpoint).port,
+      RATE_LIMIT_PROXY_WAIT_BUDGET_SECONDS: '6',
       RATE_LIMIT_PROXY_UPSTREAM_URL: config.upstream,
       RATE_LIMIT_PROXY_UPSTREAM_KEY: upstreamKey,
       RATE_LIMIT_PROXY_LOCAL_KEY: localKey,
@@ -575,6 +590,10 @@ test('standalone entry point starts the shared proxy, retries over HTTPS and han
   assert.equal(valid.body.toString(), 'replayed');
   assert.deepEqual(attempts[0].body, attempts[1].body);
   assert.equal((await begin(proxy.endpoint, { auth: null, headers }).result).status, 401);
+  const overBudget = await begin(proxy.endpoint, { auth: null, headers }).result;
+  assert.equal(overBudget.status, 429);
+  assert.deepEqual(JSON.parse(overBudget.body), { error: { code: 'tokens_busy', seconds: 2 } });
+  assert.equal(attempts.length, 4);
   child.kill('SIGTERM');
   const exitStatus = await exit;
   if (process.platform !== 'win32') {
