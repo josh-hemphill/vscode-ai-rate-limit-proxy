@@ -23,6 +23,7 @@ exports.run = async function run() {
   const clipboard = vscode.env.clipboard;
   const original = await clipboard.readText();
   const config = vscode.workspace.getConfiguration('rateLimitProxy');
+  assert.equal(config.inspect('waitBudgetSeconds')?.defaultValue, 80);
   // Use an isolated user profile and a port other than the production default.
   const port = 19427;
   await config.update('port', port, vscode.ConfigurationTarget.Global);

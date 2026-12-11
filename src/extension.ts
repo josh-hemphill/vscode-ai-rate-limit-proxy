@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import * as vscode from 'vscode';
-import { loopback, route, startProxy, upstreamHeader, validateUpstream } from './proxy';
+import { loopback, route, startProxy, upstreamHeader, validateUpstream, validateWaitBudgetSeconds } from './proxy';
 import { describeProxyEvent } from './logging';
 import type { ProxyConfig, ProxyEvent, RunningProxy } from './proxy';
 
@@ -28,6 +28,14 @@ function configuredPort(): number {
   const port = userSetting<number>('port');
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new SetupError('Set an integer proxy port from 1024 to 65535.');
   return port;
+}
+
+function configuredWaitBudget(): number {
+  try {
+    return validateWaitBudgetSeconds(userSetting<unknown>('waitBudgetSeconds'));
+  } catch (error) {
+    throw new SetupError((error as Error).message);
+  }
 }
 
 function parseUrl(value: string): URL {
@@ -201,8 +209,9 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!authChoices.some((choice) => choice.value === auth)) throw new SetupError('Select an upstream authentication mode.');
     const retry = readRetryPolicy();
     const port = configuredPort();
+    const waitBudgetSeconds = configuredWaitBudget();
     try {
-      running = await startProxy({ port, upstream: endpoint, auth, upstreamKey: credential.key, localKey: await localKey(), retry }, { onEvent: report });
+      running = await startProxy({ port, upstream: endpoint, auth, upstreamKey: credential.key, localKey: await localKey(), retry, waitBudgetSeconds }, { onEvent: report });
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code === 'EADDRINUSE') {
         throw new SetupError(`Proxy port ${port} is in use. Stop the other listener or change the port and Custom Endpoint URL.`);

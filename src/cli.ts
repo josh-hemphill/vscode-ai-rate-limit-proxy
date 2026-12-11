@@ -1,5 +1,5 @@
 import { describeProxyEvent } from './logging';
-import { startProxy, upstreamHeader, validateUpstream } from './proxy';
+import { defaultWaitBudgetSeconds, startProxy, upstreamHeader, validateUpstream, validateWaitBudgetSeconds } from './proxy';
 import type { ProxyConfig } from './proxy';
 
 function codeList(env: NodeJS.ProcessEnv, name: string): string[] {
@@ -27,6 +27,8 @@ function readConfig(env: NodeJS.ProcessEnv): ProxyConfig {
   if (!/^\d+$/.test(portText) || port < 1024 || port > 65535) {
     throw new Error('RATE_LIMIT_PROXY_PORT must be an integer from 1024 to 65535.');
   }
+  const budget = env.RATE_LIMIT_PROXY_WAIT_BUDGET_SECONDS;
+  const waitBudgetSeconds = validateWaitBudgetSeconds(budget === undefined ? defaultWaitBudgetSeconds : Number(budget));
   const upstream = validateUpstream(env.RATE_LIMIT_PROXY_UPSTREAM_URL ?? '').href;
   const auth = env.RATE_LIMIT_PROXY_UPSTREAM_AUTH ?? 'bearer';
   if (auth !== 'bearer' && auth !== 'api-key' && auth !== 'x-api-key') {
@@ -44,7 +46,7 @@ function readConfig(env: NodeJS.ProcessEnv): ProxyConfig {
   const trustJsonSeconds429 = flag(env, 'RATE_LIMIT_PROXY_TRUST_JSON_SECONDS_429');
   if (trustJsonSeconds429 && !path) throw new Error('Set RATE_LIMIT_PROXY_JSON_SECONDS_PATH to trust JSON-only 429s.');
   return {
-    port, upstream, auth, upstreamKey, localKey,
+    port, upstream, auth, upstreamKey, localKey, waitBudgetSeconds,
     retry: {
       transientCodes: codeList(env, 'RATE_LIMIT_PROXY_TRANSIENT_CODES'),
       terminalCodes: codeList(env, 'RATE_LIMIT_PROXY_TERMINAL_CODES'),

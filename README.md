@@ -16,13 +16,14 @@ Use desktop VS Code 1.148 or later and a trusted local workspace. The tested cli
 
 The extension status item shows the connection and any cooldown. It opens the **AI Rate Limit Proxy** output channel. The channel reports status and retry timing. It excludes keys, URL query strings, prompts, and responses.
 
-**Start** enables automatic start on the next eligible VS Code launch. **Stop** closes the listener and disables automatic start. Provider, port, and retry rule changes apply on the next stop/start. To switch back, select your previous model and stop or disable the proxy extension.
+**Start** enables automatic start on the next eligible VS Code launch. **Stop** closes the listener and disables automatic start. Provider, port, wait budget, and retry rule changes apply on the next stop/start. To switch back, select your previous model and stop or disable the proxy extension.
 
 ## Retry rules
 
 - Configure classification before relying on retries. An unknown or terminal 429 passes through. A recognized terminal code takes precedence even when the provider sends a delay. For header-only or JSON-only providers that omit a code, enable the matching **Trust Header Only 429** or **Trust JSON Seconds 429** setting only when the provider documents that the signal means a transient rejection before generation.
 - A valid `Retry-After` wins. An absent or malformed header falls back to the configured field, which accepts a nonnegative JSON number in seconds. The wait starts when the upstream 429 has been fully read. Zero waits get a 250 ms floor.
-- The total pre-response budget is 80 seconds, with 5 seconds reserved for replay connection and response headers. The proxy waits the full requested interval when it fits. When it cannot fit, it returns the original 429 and continues honoring the shared cooldown for later requests. The second upstream 429 is terminal for the current request and can extend that cooldown.
+- The total wait for response headers defaults to 80 seconds. To change it in VS Code, set **AI Rate Limit Proxy: Wait Budget Seconds** (`rateLimitProxy.waitBudgetSeconds`) in User Settings, then stop and start the proxy. For the standalone proxy, set `RATE_LIMIT_PROXY_WAIT_BUDGET_SECONDS` and restart it. Use whole seconds from 1 to 2,147,483. The budget covers upload, queueing, and cooldown, with 5 seconds reserved for replay connection and response headers. A budget of 5 seconds or less prevents replay.
+- The budget ends when response headers are sent, and VS Code may time out sooner than a larger configured value. The proxy waits the full requested interval when it fits. When it cannot fit, it returns the original 429 and continues honoring the shared cooldown for later requests. The second upstream 429 is terminal for the current request and can extend that cooldown.
 - A closed client connection cancels the pending retry or active stream. The tested Copilot Agent can keep the HTTP connection open after you cancel the turn in Chat. In that case, run **AI Rate Limit Proxy: Cancel Pending Retries** after cancelling the turn. This returns the held 429 to the client and preserves the provider cooldown. Connections lost after response headers have been sent are surfaced as stream failures without replay.
 
 Keep upstream credentials in **Configure** and put only routing parameters, such as an API version, in the configured URL. The proxy uses normal HTTPS certificate verification. The listener accepts only the local key on the one Chat Completions route. The provider error schema and supported wait window should be verified against the intended account and model. The packaged tests use a fixture.
@@ -42,6 +43,7 @@ Run `pnpm proxy` to build and start the loopback listener. Process environment v
 | Optional variable | Default or format |
 | --- | --- |
 | `RATE_LIMIT_PROXY_PORT` | `17861` |
+| `RATE_LIMIT_PROXY_WAIT_BUDGET_SECONDS` | `80` |
 | `RATE_LIMIT_PROXY_UPSTREAM_AUTH` | `bearer`, `api-key`, or `x-api-key` |
 | `RATE_LIMIT_PROXY_TRANSIENT_CODES` | JSON array, for example `'["tokens_busy"]'` |
 | `RATE_LIMIT_PROXY_TERMINAL_CODES` | JSON array, for example `'["quota_hold"]'` |
