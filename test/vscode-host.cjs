@@ -69,6 +69,7 @@ async function configuredHost(config, clipboard) {
   function windowFixture(id, chooseErrorAction) {
     const notifications = [];
     const logs = [];
+    const endpointPrompts = [];
     const extension = loadExtension({
       env: vscode.env,
       workspace: vscode.workspace,
@@ -83,7 +84,11 @@ async function configuredHost(config, clipboard) {
       },
       window: {
         createStatusBarItem: vscode.window.createStatusBarItem,
-        showInputBox: async ({ password }) => password ? 'fixture-upstream-key' : upstreamUrl,
+        async showInputBox({ password, value }) {
+          if (password) return 'fixture-upstream-key';
+          endpointPrompts.push(value);
+          return upstreamUrl;
+        },
         showQuickPick: async (choices) => choices[0],
         async showErrorMessage(message, ...choices) {
           notifications.push({ message, choices });
@@ -102,7 +107,7 @@ async function configuredHost(config, clipboard) {
     });
     extension.activate(context);
     const fixture = {
-      extension, notifications, logs,
+      extension, notifications, logs, endpointPrompts,
       run: (name) => vscode.commands.executeCommand(id + '.rateLimitProxy.' + name),
     };
     windows.push(fixture);
@@ -154,7 +159,11 @@ async function configuredHost(config, clipboard) {
     assert.equal(attempts.length, 1);
 
     await set('waitBudgetSeconds', 20);
+    await owner.run('disableAutoStart');
+    assert.equal(shared.get('rateLimitProxy.autoStart'), false);
+    assert.equal(await listening(port), true);
     await owner.run('start');
+    assert.equal(shared.get('rateLimitProxy.autoStart'), true);
     assert.match(owner.notifications.at(-1).message, /Run Stop, then Start/);
     await owner.run('stop');
     await owner.run('start');
@@ -184,11 +193,16 @@ async function configuredHost(config, clipboard) {
     assert.equal(await listening(port), false);
 
     await set('upstreamUrl', 17);
-    await other.run('start');
-    assert.deepEqual(other.notifications.at(-1), {
+    const malformed = windowFixture('auditMalformed', 'Configure');
+    await malformed.run('start');
+    assert.deepEqual(malformed.notifications[0], {
       message: 'Enter a full HTTPS upstream endpoint URL.',
       choices: ['Configure'],
     });
+    await until(() => malformed.notifications.length === 2);
+    assert.deepEqual(malformed.endpointPrompts, ['']);
+    assert.equal(config.inspect('upstreamUrl').globalValue, upstreamUrl);
+    await set('upstreamUrl', 17);
     shared.set('rateLimitProxy.autoStart', true);
     const failed = windowFixture('auditFailed', 'Disable Automatic Start');
     await until(() => shared.get('rateLimitProxy.autoStart') === false);

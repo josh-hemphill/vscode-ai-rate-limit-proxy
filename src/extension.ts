@@ -96,11 +96,11 @@ const authChoices = [
 ] as const;
 
 async function configure(context: vscode.ExtensionContext): Promise<void> {
-  const current = userSetting<string>('upstreamUrl');
+  const current = userSetting<unknown>('upstreamUrl');
   const entered = await vscode.window.showInputBox({
     title: 'AI Rate Limit Proxy · Upstream HTTPS URL',
     prompt: 'Enter the full OpenAI-compatible Chat Completions URL.',
-    value: current || '',
+    value: typeof current === 'string' ? current : '',
     placeHolder: 'https://provider.example/v1/chat/completions',
     ignoreFocusOut: true,
     validateInput: (text) => {
