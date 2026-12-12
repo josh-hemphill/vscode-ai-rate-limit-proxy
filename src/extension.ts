@@ -9,7 +9,11 @@ const storedUpstreamKey = 'rateLimitProxy.upstreamCredential';
 const storedLocalKey = 'rateLimitProxy.localKey';
 const autoStartKey = 'rateLimitProxy.autoStart';
 
-class SetupError extends Error {}
+class SetupError extends Error {
+  constructor(message: string, readonly offerConfigure = false) {
+    super(message);
+  }
+}
 
 function configuration() {
   return vscode.workspace.getConfiguration(namespace);
@@ -38,11 +42,12 @@ function configuredWaitBudget(): number {
   }
 }
 
-function parseUrl(value: string): URL {
+function parseUrl(value: unknown, offerConfigure = false): URL {
+  if (typeof value !== 'string') throw new SetupError('Enter a full HTTPS upstream endpoint URL.', offerConfigure);
   try {
     return validateUpstream(value);
   } catch (error) {
-    throw new SetupError((error as Error).message);
+    throw new SetupError((error as Error).message, offerConfigure);
   }
 }
 
@@ -91,11 +96,11 @@ const authChoices = [
 ] as const;
 
 async function configure(context: vscode.ExtensionContext): Promise<void> {
-  const current = userSetting<string>('upstreamUrl');
+  const current = userSetting<unknown>('upstreamUrl');
   const entered = await vscode.window.showInputBox({
     title: 'AI Rate Limit Proxy · Upstream HTTPS URL',
     prompt: 'Enter the full OpenAI-compatible Chat Completions URL.',
-    value: current || '',
+    value: typeof current === 'string' ? current : '',
     placeHolder: 'https://provider.example/v1/chat/completions',
     ignoreFocusOut: true,
     validateInput: (text) => {
@@ -165,14 +170,6 @@ export function activate(context: vscode.ExtensionContext): void {
     return next;
   }
 
-  async function localKey(): Promise<string> {
-    const saved = await context.secrets.get(storedLocalKey);
-    if (saved) return saved;
-    const generated = randomBytes(32).toString('base64url');
-    await context.secrets.store(storedLocalKey, generated);
-    return generated;
-  }
-
   function updateStatus(): void {
     if (!running) {
       status.hide();
@@ -202,9 +199,13 @@ export function activate(context: vscode.ExtensionContext): void {
   async function start(): Promise<void> {
     if (running) return;
     if (!usableDesktop()) throw new SetupError('Use a trusted local desktop VS Code workspace.');
-    const endpoint = parseUrl(userSetting<string>('upstreamUrl') || '').href;
+    const upstreamUrl = userSetting<unknown>('upstreamUrl');
+    if (typeof upstreamUrl === 'string' && !upstreamUrl.trim()) {
+      throw new SetupError('Run AI Rate Limit Proxy: Configure to set up the upstream endpoint.', true);
+    }
+    const endpoint = parseUrl(upstreamUrl, true).href;
     const credential = await getCredential(context.secrets);
-    if (!credential || credential.upstream !== endpoint) throw new SetupError('Run AI Rate Limit Proxy: Configure to store the key for this endpoint.');
+    if (!credential || credential.upstream !== endpoint) throw new SetupError('Run AI Rate Limit Proxy: Configure to store the key for this endpoint.', true);
     const auth = userSetting<ProxyConfig['auth']>('upstreamAuth');
     if (!authChoices.some((choice) => choice.value === auth)) throw new SetupError('Select an upstream authentication mode.');
     const retry = readRetryPolicy();
@@ -251,15 +252,31 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   }
 
+  function inform(message: string): void {
+    output.info(message);
+    void vscode.window.showInformationMessage(message);
+  }
+
+  function reportSetupError(error: unknown, fallback: string, automatic = false): void {
+    const message = error instanceof SetupError ? error.message : fallback;
+    output.info(message);
+    const actions: string[] = [];
+    if (error instanceof SetupError && error.offerConfigure) actions.push('Configure');
+    if (automatic) actions.push('Disable Automatic Start');
+    void vscode.window.showErrorMessage(message, ...actions).then((choice) => {
+      if (choice === 'Configure') return vscode.commands.executeCommand(namespace + '.configure');
+      if (choice === 'Disable Automatic Start') return vscode.commands.executeCommand(namespace + '.disableAutoStart');
+      return undefined;
+    });
+  }
+
   function register(command: string, action: () => Promise<void>): void {
     context.subscriptions.push(vscode.commands.registerCommand(namespace + '.' + command, () =>
       serialize(async () => {
         try {
           await action();
         } catch (error) {
-          const message = error instanceof SetupError ? error.message : 'AI Rate Limit Proxy could not complete this command.';
-          output.info(message);
-          void vscode.window.showErrorMessage(message);
+          reportSetupError(error, 'AI Rate Limit Proxy could not complete this command.');
         }
       })));
   }
@@ -269,20 +286,37 @@ export function activate(context: vscode.ExtensionContext): void {
     await configure(context);
   });
   register('start', async () => {
+    const alreadyRunning = !!running;
     await start();
     await context.globalState.update(autoStartKey, true);
+    if (alreadyRunning) {
+      inform('The proxy is already running in this window. Automatic start is enabled. Run Stop, then Start to apply settings changes.');
+    }
   });
   register('stop', async () => {
+    if (!running) {
+      const disableHelp = context.globalState.get(autoStartKey) ? ' To turn off automatic start, run AI Rate Limit Proxy: Disable Automatic Start.' : '';
+      inform('No proxy is running in this window. To stop a proxy in another window, run Stop there.' + disableHelp);
+      return;
+    }
     await stop();
     await context.globalState.update(autoStartKey, false);
+    void vscode.window.showInformationMessage('Stopped the proxy and disabled automatic start.');
+  });
+  register('disableAutoStart', async () => {
+    await context.globalState.update(autoStartKey, false);
+    inform('Automatic start is disabled. Any running proxy keeps listening.');
   });
   register('cancelPendingRetries', async () => {
-    const count = running?.proxy.cancelPendingRetries() ?? 0;
+    if (!running) {
+      inform('No proxy is running in this window. To cancel a retry, run this command in the window running the proxy.');
+      return;
+    }
+    const count = running.proxy.cancelPendingRetries();
     const message = count
       ? `Cancelled ${count} pending proxy ${count === 1 ? 'retry' : 'retries'}.`
       : 'No proxy retries are waiting.';
-    output.info(message);
-    void vscode.window.showInformationMessage(message);
+    inform(message);
   });
   register('copyEndpoint', async () => {
     const url = running?.proxy.endpoint ?? `http://${loopback}:${configuredPort()}${route}`;
@@ -291,8 +325,8 @@ export function activate(context: vscode.ExtensionContext): void {
   });
   register('copyKey', async () => {
     if (!usableDesktop()) throw new SetupError('Use a trusted local desktop VS Code workspace.');
-    const key = running?.localKey ?? await localKey();
-    await vscode.env.clipboard.writeText(key);
+    if (!running) throw new SetupError('Run Copy Local API Key in the window running the proxy. If the proxy is stopped, run Start first.');
+    await vscode.env.clipboard.writeText(running.localKey);
     void vscode.window.showInformationMessage(`Copied the local key. Use it only in the proxy’s Custom Endpoint configuration.`);
   });
   register('showOutput', async () => output.show());
@@ -300,9 +334,7 @@ export function activate(context: vscode.ExtensionContext): void {
   deactivateProxy = () => serialize(stop);
   if (context.globalState.get(autoStartKey) && usableDesktop()) {
     void serialize(start).catch((error) => {
-      const message = error instanceof SetupError ? error.message : 'AI Rate Limit Proxy could not start.';
-      output.info(message);
-      void vscode.window.showErrorMessage(message);
+      reportSetupError(error, 'AI Rate Limit Proxy could not start.', true);
     });
   }
 }

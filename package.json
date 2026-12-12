@@ -46,6 +46,11 @@
         "category": "AI Rate Limit Proxy"
       },
       {
+        "command": "rateLimitProxy.disableAutoStart",
+        "title": "Disable Automatic Start",
+        "category": "AI Rate Limit Proxy"
+      },
+      {
         "command": "rateLimitProxy.cancelPendingRetries",
         "title": "Cancel Pending Retries",
         "category": "AI Rate Limit Proxy"

@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
-const { execFileSync, spawn, spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const { once } = require('node:events');
-const { mkdtempSync, readFileSync, rmSync } = require('node:fs');
+const { mkdtempSync, rmSync } = require('node:fs');
 const { request } = require('node:http');
 const { createServer } = require('node:https');
 const { connect } = require('node:net');
@@ -11,6 +11,8 @@ const path = require('node:path');
 const { after, before, test } = require('node:test');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { loopback, localKeyHeader, route, startProxy, validateUpstream } = require('../out/proxy');
+
+const { createCertificate, readCertificate } = require('./helpers/tls.cjs');
 
 const localKey = 'test-local-unique';
 const upstreamKey = 'test-upstream-unique';
@@ -22,13 +24,9 @@ let temp, credentials, ca;
 
 before(() => {
   temp = mkdtempSync(path.join(tmpdir(), 'rate-limit-proxy-test-'));
-  execFileSync('openssl', [
-    'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-batch', '-days', '1',
-    '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1',
-    '-keyout', path.join(temp, 'key.pem'), '-out', path.join(temp, 'cert.pem'),
-  ], { stdio: 'ignore' });
-  ca = readFileSync(path.join(temp, 'cert.pem'));
-  credentials = { cert: ca, key: readFileSync(path.join(temp, 'key.pem')) };
+  createCertificate(temp);
+  credentials = readCertificate(temp);
+  ca = credentials.cert;
 });
 
 after(() => { if (temp) rmSync(temp, { recursive: true, force: true }); });
@@ -453,20 +451,26 @@ test('raw duplicate Retry-After fields survive terminal relay or trigger JSON fa
   assert.ok(attempts[2].at - attempts[1].at < 1200);
 });
 
-test('upload timeout with valid headers returns 408 and releases admission without dispatch', async (t) => {
-  const { proxy, attempts } = await setup(t, (_req, res) => res.end('next'), { limits: { requests: 1, uploadMs: 100 } });
+for (const budgetExpiresFirst of [false, true]) test(`upload timeout from ${budgetExpiresFirst ? 'the wait budget' : 'the upload cap'} returns 408 without dispatch`, async (t) => {
+  const limits = budgetExpiresFirst ? { budgetMs: 100 } : { uploadMs: 100 };
+  const { proxy, attempts } = await setup(t, (_req, res) => res.end('next'), { limits: { requests: 1, ...limits } });
   const response = await new Promise((resolve, reject) => {
     const req = request(proxy.endpoint, {
       method: 'POST', agent: false, headers: { 'content-length': '20', [localKeyHeader]: localKey },
     }, (result) => {
-      result.resume();
-      result.once('end', () => resolve(result.statusCode));
+      let body = '';
+      result.setEncoding('utf8');
+      result.on('data', (chunk) => { body += chunk; });
+      result.once('end', () => resolve({ status: result.statusCode, body }));
+      result.on('error', reject);
     });
     req.on('error', reject);
     req.write('incomplete');
     t.after(() => req.destroy());
   });
-  assert.equal(response, 408);
+  assert.equal(response.status, 408);
+  const expected = budgetExpiresFirst ? /wait budget expired while reading the request upload/ : /Request upload timed out/;
+  assert.match(JSON.parse(response.body).error.message, expected);
   assert.equal(attempts.length, 0);
   assert.equal((await begin(proxy.endpoint).result).status, 200);
 });
@@ -541,6 +545,22 @@ test('a 429 that stalls after inspection timeout relays its headers, then aborts
   assert.equal((await begin(proxy.endpoint).result).body.toString(), 'recovered');
 });
 
+
+test('standalone names the required upstream setting in startup errors without echoing input', () => {
+  const cli = path.resolve(__dirname, '../out/cli.js');
+  for (const [env, setting] of [
+    [{}, 'RATE_LIMIT_PROXY_UPSTREAM_URL'],
+    [{ RATE_LIMIT_PROXY_UPSTREAM_URL: 'http://example.invalid/fixture-secret' }, 'RATE_LIMIT_PROXY_UPSTREAM_URL'],
+    [{ RATE_LIMIT_PROXY_UPSTREAM_URL: 'https://example.invalid/fixture' }, 'RATE_LIMIT_PROXY_UPSTREAM_KEY'],
+    [{ RATE_LIMIT_PROXY_UPSTREAM_URL: 'https://example.invalid/fixture', RATE_LIMIT_PROXY_UPSTREAM_KEY: 'fixture secret' }, 'RATE_LIMIT_PROXY_UPSTREAM_KEY'],
+  ]) {
+    const result = spawnSync(process.execPath, [cli], { env, encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, new RegExp(setting));
+    assert.match(result.stderr, /\.env\.proxy/);
+    assert.doesNotMatch(result.stderr, /fixture[- ]secret/);
+  }
+});
 
 test('standalone rejects malformed and out-of-range wait budgets before startup', () => {
   const cli = path.resolve(__dirname, '../out/cli.js');
