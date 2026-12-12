@@ -57,7 +57,16 @@ async function configuredHost(config, clipboard) {
   };
   const set = (key, value) => config.update(key, value, vscode.ConfigurationTarget.Global);
 
-  function windowFixture(id) {
+  const windows = [];
+  async function until(predicate) {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (predicate()) return;
+      await sleep(10);
+    }
+    assert.fail('The expected extension state was not reached');
+  }
+
+  function windowFixture(id, chooseErrorAction) {
     const notifications = [];
     const logs = [];
     const extension = loadExtension({
@@ -67,14 +76,19 @@ async function configuredHost(config, clipboard) {
       StatusBarAlignment: vscode.StatusBarAlignment,
       ConfigurationTarget: vscode.ConfigurationTarget,
       commands: {
-        executeCommand: vscode.commands.executeCommand,
+        executeCommand: (name, ...args) => vscode.commands.executeCommand(
+          name.startsWith('rateLimitProxy.') ? id + '.' + name : name, ...args,
+        ),
         registerCommand: (name, handler) => vscode.commands.registerCommand(id + '.' + name, handler),
       },
       window: {
         createStatusBarItem: vscode.window.createStatusBarItem,
         showInputBox: async ({ password }) => password ? 'fixture-upstream-key' : upstreamUrl,
         showQuickPick: async (choices) => choices[0],
-        async showErrorMessage(message, ...choices) { notifications.push({ message, choices }); },
+        async showErrorMessage(message, ...choices) {
+          notifications.push({ message, choices });
+          if (choices.includes(chooseErrorAction)) return chooseErrorAction;
+        },
         async showInformationMessage(message) { notifications.push({ message }); },
         createOutputChannel(...args) {
           const output = vscode.window.createOutputChannel(...args);
@@ -87,13 +101,15 @@ async function configuredHost(config, clipboard) {
       },
     });
     extension.activate(context);
-    return {
+    const fixture = {
       extension, notifications, logs,
       run: (name) => vscode.commands.executeCommand(id + '.rateLimitProxy.' + name),
     };
+    windows.push(fixture);
+    return fixture;
   }
 
-  const owner = windowFixture('auditOwner');
+  const owner = windowFixture('auditOwner', 'Configure');
   const other = windowFixture('auditOther');
   const send = (key) => fetch(endpoint, {
     method: 'POST',
@@ -110,7 +126,7 @@ async function configuredHost(config, clipboard) {
       message: 'Run AI Rate Limit Proxy: Configure to set up the upstream endpoint.',
       choices: ['Configure'],
     });
-    await owner.run('configure');
+    await until(() => shared.has('rateLimitProxy.upstreamCredential'));
     await set('transientCodes', ['fixture_busy']);
 
     const starting = owner.run('start');
@@ -122,6 +138,8 @@ async function configuredHost(config, clipboard) {
     releaseStorage();
     await starting;
     assert.equal(keyWrites, 1);
+    await owner.run('copyEndpoint');
+    assert.equal(await clipboard.readText(), endpoint);
     await owner.run('copyKey');
     const key = await clipboard.readText();
     assert.match(key, /^[A-Za-z0-9_-]{43}$/);
@@ -141,10 +159,7 @@ async function configuredHost(config, clipboard) {
     await owner.run('stop');
     await owner.run('start');
     const pending = send(key);
-    for (let attempt = 0; attempt < 200 && owner.logs.filter((line) => line.includes('Cooldown')).length < 2; attempt++) {
-      await sleep(10);
-    }
-    assert.equal(owner.logs.filter((line) => line.includes('Cooldown')).length, 2);
+    await until(() => owner.logs.filter((line) => line.includes('Cooldown')).length === 2);
     await other.run('cancelPendingRetries');
     assert.match(other.notifications.at(-1).message, /window running the proxy/);
     await other.run('stop');
@@ -167,9 +182,29 @@ async function configuredHost(config, clipboard) {
     assert.deepEqual(attempts, Array(3).fill('Bearer fixture-upstream-key'));
     await owner.run('stop');
     assert.equal(await listening(port), false);
+
+    await set('upstreamUrl', 17);
+    await other.run('start');
+    assert.deepEqual(other.notifications.at(-1), {
+      message: 'Enter a full HTTPS upstream endpoint URL.',
+      choices: ['Configure'],
+    });
+    shared.set('rateLimitProxy.autoStart', true);
+    const failed = windowFixture('auditFailed', 'Disable Automatic Start');
+    await until(() => shared.get('rateLimitProxy.autoStart') === false);
+    assert.deepEqual(failed.notifications[0], {
+      message: 'Enter a full HTTPS upstream endpoint URL.',
+      choices: ['Configure', 'Disable Automatic Start'],
+    });
+    assert.match(failed.notifications.at(-1).message, /Automatic start is disabled/);
+    const next = windowFixture('auditNext');
+    await next.run('copyEndpoint');
+    assert.equal(next.notifications.length, 1);
+    assert.match(next.notifications[0].message, /Copied the proxy/);
+    assert.equal(await listening(port), false);
   } finally {
     releaseStorage();
-    await Promise.all([owner.extension.deactivate(), other.extension.deactivate()]);
+    await Promise.all(windows.map(({ extension }) => extension.deactivate()));
     subscriptions.forEach((subscription) => subscription.dispose());
     upstream.close();
     upstream.closeAllConnections();
@@ -181,7 +216,7 @@ exports.run = async function run() {
   assert.ok(extension);
   await extension.activate();
   const commands = await vscode.commands.getCommands(true);
-  for (const name of ['configure', 'start', 'stop', 'cancelPendingRetries', 'copyEndpoint', 'copyKey']) {
+  for (const name of ['configure', 'start', 'stop', 'disableAutoStart', 'cancelPendingRetries', 'copyEndpoint', 'copyKey']) {
     assert.ok(commands.includes('rateLimitProxy.' + name), name);
   }
 

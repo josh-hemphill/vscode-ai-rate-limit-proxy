@@ -112,5 +112,6 @@ you repeat a case, so the fixture sends a fresh 429.
 The proxy prints a one-second cooldown and a replay. Curl then prints SSE
 chunks followed by data: [DONE]. To test the budget gate, use a new marker
 such as COMPAT_90_HEADER_CLI2. The proxy returns the fixture's original 429
-without replay and honors the cooldown for later requests. Stop both
+without replay and honors the cooldown for later requests. Wait for the
+cooldown to expire or restart this local test proxy before trying a new case. Stop both
 processes with Ctrl+C when done.
