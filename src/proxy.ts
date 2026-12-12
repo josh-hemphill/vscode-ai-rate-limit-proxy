@@ -367,6 +367,11 @@ export async function startProxy(config: ProxyConfig, options: StartOptions = {}
       try {
         if (expectContinue && !(Number(request.headers['content-length']) > limits.bodyBytes)) response.writeContinue();
         body = await readUpload(request, limits.bodyBytes, uploadSignal);
+      } catch (error) {
+        if (headerTimer.signal.aborted && error === headerTimer.signal.reason) {
+          throw new ProxyFailure(408, 'The proxy wait budget expired while reading the request upload.');
+        }
+        throw error;
       } finally {
         uploadTimer.clear();
       }

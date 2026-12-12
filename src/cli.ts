@@ -40,13 +40,22 @@ function readConfig(env: NodeJS.ProcessEnv): ProxyConfig {
     throw new Error('RATE_LIMIT_PROXY_PORT must be an integer from 1024 to 65535.');
   }
   const waitBudgetSeconds = readWaitBudget(env);
-  const upstream = validateUpstream(env.RATE_LIMIT_PROXY_UPSTREAM_URL ?? '').href;
+  let upstream: string;
+  try {
+    upstream = validateUpstream(env.RATE_LIMIT_PROXY_UPSTREAM_URL ?? '').href;
+  } catch (error) {
+    throw new Error(`RATE_LIMIT_PROXY_UPSTREAM_URL: ${(error as Error).message} Set it in .env.proxy or the process environment.`);
+  }
   const auth = env.RATE_LIMIT_PROXY_UPSTREAM_AUTH ?? 'bearer';
   if (auth !== 'bearer' && auth !== 'api-key' && auth !== 'x-api-key') {
     throw new Error('RATE_LIMIT_PROXY_UPSTREAM_AUTH must be bearer, api-key, or x-api-key.');
   }
   const upstreamKey = env.RATE_LIMIT_PROXY_UPSTREAM_KEY ?? '';
-  upstreamHeader(auth, upstreamKey);
+  try {
+    upstreamHeader(auth, upstreamKey);
+  } catch {
+    throw new Error('Set RATE_LIMIT_PROXY_UPSTREAM_KEY to a nonempty API key without spaces in .env.proxy or the process environment.');
+  }
   const localKey = env.RATE_LIMIT_PROXY_LOCAL_KEY ?? '';
   if (!/^[!-~]+$/.test(localKey)) throw new Error('Set RATE_LIMIT_PROXY_LOCAL_KEY to a nonempty key without spaces.');
 

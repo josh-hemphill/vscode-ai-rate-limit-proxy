@@ -14,7 +14,7 @@ Use desktop VS Code 1.148 or later and a trusted local workspace. The tested cli
 
 6. Select the model in Chat's picker. For the Copilot harness, enable `chat.agentHost.byokModels.enabled` if required by your VS Code configuration. Choose a model with tools to use Agent mode. Organization policy may restrict BYOK.
 
-The extension status item shows the connection and any cooldown. It opens the **AI Rate Limit Proxy** output channel. The channel reports status and retry timing. It excludes keys, URL query strings, prompts, and responses.
+Copy the local key from the window running the proxy, after **Start** completes. That window also owns **Stop** and **Cancel Pending Retries**. The status item shows the connection or cooldown and opens the **AI Rate Limit Proxy** output channel. The channel reports status and retry timing. It excludes keys, URL query strings, prompts, and responses.
 
 **Start** enables automatic start on the next eligible VS Code launch. **Stop** closes the listener and disables automatic start. Provider, port, wait budget, and retry rule changes apply on the next stop/start. To switch back, select your previous model and stop or disable the proxy extension.
 
@@ -23,7 +23,7 @@ The extension status item shows the connection and any cooldown. It opens the **
 - Configure classification before relying on retries. The proxy retries a 429 only when it has a usable delay and either a configured transient code or an explicitly trusted delay signal. **Trust Header Only 429** and **Trust JSON Seconds 429** can authorize a retry when the code is absent or unknown. Enable either option only when the provider documents that the signal itself means a transient rejection before generation. A recognized terminal code always prevents a retry.
 - A valid `Retry-After` wins. An absent or malformed header falls back to the configured field, which accepts a nonnegative JSON number in seconds. The wait starts when the upstream 429 has been fully read. Zero waits get a 250 ms floor.
 - The total wait for response headers defaults to 80 seconds. To change it in VS Code, set **AI Rate Limit Proxy: Wait Budget Seconds** (`rateLimitProxy.waitBudgetSeconds`) in User Settings, then stop and start the proxy. For the standalone proxy, set `RATE_LIMIT_PROXY_WAIT_BUDGET_SECONDS` and restart it. Use whole seconds from 1 to 2,147,483. The budget covers upload, queueing, and cooldown, with 5 seconds reserved for replay connection and response headers. A budget of 5 seconds or less prevents replay.
-- The budget ends when response headers are sent, and VS Code may time out sooner than a larger configured value. The proxy waits the full requested interval when it fits. When it cannot fit, it returns the original 429 and continues honoring the shared cooldown for later requests. The second upstream 429 is terminal for the current request and can extend that cooldown.
+- The budget ends when response headers are sent, and VS Code may time out sooner than a larger configured value. The proxy waits the full requested interval when it fits. When it cannot fit, it returns the original 429 and continues honoring the shared cooldown for later requests. The second upstream 429 is terminal for the current request and can extend that cooldown. If a request exceeds its wait budget, check the cooldown in the output channel, wait for it to clear, or increase the budget if the client can keep the request open.
 - A closed client connection cancels the pending retry or active stream. The tested Copilot Agent can keep the HTTP connection open after you cancel the turn in Chat. In that case, run **AI Rate Limit Proxy: Cancel Pending Retries** after cancelling the turn. This returns the held 429 to the client and preserves the provider cooldown. Connections lost after response headers have been sent are surfaced as stream failures without replay.
 
 Keep upstream credentials in **Configure** and put only routing parameters, such as an API version, in the configured URL. The proxy uses normal HTTPS certificate verification. The listener accepts only the local key on the one Chat Completions route. The provider error schema and supported wait window should be verified against the intended account and model. The packaged tests use a fixture.
@@ -51,7 +51,7 @@ Run `pnpm proxy` to build and start the loopback listener. Process environment v
 | `RATE_LIMIT_PROXY_TRUST_HEADER_ONLY_429` | `false` |
 | `RATE_LIMIT_PROXY_TRUST_JSON_SECONDS_429` | `false` |
 
-The CLI uses the same [retry rules](#retry-rules) as the extension and passes through 429s by default. For a local HTTPS test fixture, set `NODE_EXTRA_CA_CERTS` to the fixture certificate in your shell before running `pnpm proxy`. Node reads this setting at startup.
+The CLI uses the same [retry rules](#retry-rules) as the extension and passes through 429s by default. For a provider-free test of startup, retry, and streaming, use the standalone HTTPS walkthrough in the [compatibility fixture](compatibility/README.txt).
 
 ## Build and test
 

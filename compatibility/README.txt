@@ -72,3 +72,45 @@ For Cancel, stop the turn as soon as the proxy shows the cooldown, then
 run AI Rate Limit Proxy: Cancel Pending Retries. The Agent can leave its
 HTTP connection open after the turn stops. Verify that no second upstream
 request arrives after the delay.
+
+
+Standalone HTTPS test (no provider credentials)
+
+From the repository root, run pnpm install --frozen-lockfile once. In the
+first terminal, create a fixture directory and certificate, then launch the
+fixture on port 17461. Keep the terminal open and note the printed directory.
+
+    fixture_dir=$(mktemp -d /tmp/proxy-https-fixture.XXXXXX)
+    printf '%s\n' 'fixture-file-content-7f328a' > "$fixture_dir/sentinel.txt"
+    openssl req -x509 -newkey rsa:2048 -nodes -batch -days 1 -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 -keyout "$fixture_dir/key.pem" -out "$fixture_dir/cert.pem"
+    printf '%s\n' "$fixture_dir"
+    node compatibility/fixture.mjs "$fixture_dir/sentinel.txt" --https "$fixture_dir/cert.pem" "$fixture_dir/key.pem" 17461
+
+In the second terminal, set fixture_dir to the directory printed above and
+start the standalone proxy. Ports 17461 and 17462 must be free. The keys below
+are disposable fixture values. NODE_EXTRA_CA_CERTS trusts only the additional
+fixture certificate for this process, together with Node's usual trusted CAs.
+
+    NODE_EXTRA_CA_CERTS="$fixture_dir/cert.pem" \
+    RATE_LIMIT_PROXY_PORT=17462 \
+    RATE_LIMIT_PROXY_UPSTREAM_URL=https://127.0.0.1:17461/v1/chat/completions \
+    RATE_LIMIT_PROXY_UPSTREAM_AUTH=bearer \
+    RATE_LIMIT_PROXY_UPSTREAM_KEY=fixture-upstream-key \
+    RATE_LIMIT_PROXY_LOCAL_KEY=fixture-local-key \
+    RATE_LIMIT_PROXY_TRANSIENT_CODES='["fixture_transient_rate_limit"]' \
+    RATE_LIMIT_PROXY_WAIT_BUDGET_SECONDS=80 \
+    pnpm proxy
+
+In a third terminal, send a request. Change the final marker suffix each time
+you repeat a case, so the fixture sends a fresh 429.
+
+    curl --no-buffer --fail-with-body http://127.0.0.1:17462/v1/chat/completions \
+      -H 'Authorization: Bearer fixture-local-key' \
+      -H 'Content-Type: application/json' \
+      --data '{"model":"compat-429","stream":true,"messages":[{"role":"user","content":"COMPAT_1_HEADER_CLI1"}]}'
+
+The proxy prints a one-second cooldown and a replay. Curl then prints SSE
+chunks followed by data: [DONE]. To test the budget gate, use a new marker
+such as COMPAT_90_HEADER_CLI2. The proxy returns the fixture's original 429
+without replay and honors the cooldown for later requests. Stop both
+processes with Ctrl+C when done.

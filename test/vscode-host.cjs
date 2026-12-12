@@ -1,7 +1,12 @@
 const assert = require('node:assert/strict');
+const { once } = require('node:events');
+const { createServer } = require('node:https');
 const { connect } = require('node:net');
+const { setTimeout: sleep } = require('node:timers/promises');
 const vscode = require('vscode');
 const { name, publisher } = require('../package.json');
+const loadExtension = require('./helpers/load-extension.cjs');
+const { readCertificate } = require('./helpers/tls.cjs');
 
 function listening(port) {
   return new Promise((resolve) => {
@@ -9,6 +14,166 @@ function listening(port) {
     socket.once('connect', () => { socket.destroy(); resolve(true); });
     socket.once('error', () => resolve(false));
   });
+}
+
+async function configuredHost(config, clipboard) {
+  const credentials = readCertificate(process.env.RATE_LIMIT_PROXY_TEST_CERT_DIR);
+  const attempts = [];
+  const upstream = createServer(credentials, (request, response) => {
+    request.resume();
+    attempts.push(request.headers.authorization);
+    if (attempts.length === 3) return response.end('fixture success');
+    response.writeHead(429, { 'retry-after': '6', 'content-type': 'application/json' });
+    response.end('{"error":{"code":"fixture_busy"}}');
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  const port = 19427;
+  const endpoint = `http://127.0.0.1:${port}/v1/chat/completions`;
+  const upstreamUrl = `https://127.0.0.1:${upstream.address().port}/v1/chat/completions`;
+  const subscriptions = [];
+  const shared = new Map();
+  let keyWrites = 0;
+  let releaseStorage;
+  let storageEntered;
+  const stored = new Promise((resolve) => { storageEntered = resolve; });
+  const firstWrite = new Promise((resolve) => { releaseStorage = resolve; });
+  const context = {
+    subscriptions,
+    secrets: {
+      async get(key) { return shared.get(key); },
+      async store(key, value) {
+        if (key === 'rateLimitProxy.localKey' && ++keyWrites === 1) {
+          storageEntered();
+          await firstWrite;
+        }
+        shared.set(key, value);
+      },
+    },
+    globalState: {
+      get: (key) => shared.get(key),
+      async update(key, value) { shared.set(key, value); },
+    },
+  };
+  const set = (key, value) => config.update(key, value, vscode.ConfigurationTarget.Global);
+
+  function windowFixture(id) {
+    const notifications = [];
+    const logs = [];
+    const extension = loadExtension({
+      env: vscode.env,
+      workspace: vscode.workspace,
+      UIKind: vscode.UIKind,
+      StatusBarAlignment: vscode.StatusBarAlignment,
+      ConfigurationTarget: vscode.ConfigurationTarget,
+      commands: {
+        executeCommand: vscode.commands.executeCommand,
+        registerCommand: (name, handler) => vscode.commands.registerCommand(id + '.' + name, handler),
+      },
+      window: {
+        createStatusBarItem: vscode.window.createStatusBarItem,
+        showInputBox: async ({ password }) => password ? 'fixture-upstream-key' : upstreamUrl,
+        showQuickPick: async (choices) => choices[0],
+        async showErrorMessage(message, ...choices) { notifications.push({ message, choices }); },
+        async showInformationMessage(message) { notifications.push({ message }); },
+        createOutputChannel(...args) {
+          const output = vscode.window.createOutputChannel(...args);
+          return {
+            info(message) { logs.push(message); output.info(message); },
+            show: () => output.show(),
+            dispose: () => output.dispose(),
+          };
+        },
+      },
+    });
+    extension.activate(context);
+    return {
+      extension, notifications, logs,
+      run: (name) => vscode.commands.executeCommand(id + '.rateLimitProxy.' + name),
+    };
+  }
+
+  const owner = windowFixture('auditOwner');
+  const other = windowFixture('auditOther');
+  const send = (key) => fetch(endpoint, {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json' },
+    body: '{}',
+    signal: AbortSignal.timeout(10_000),
+  });
+
+  try {
+    await set('port', port);
+    await set('waitBudgetSeconds', 1);
+    await owner.run('start');
+    assert.deepEqual(owner.notifications.at(-1), {
+      message: 'Run AI Rate Limit Proxy: Configure to set up the upstream endpoint.',
+      choices: ['Configure'],
+    });
+    await owner.run('configure');
+    await set('transientCodes', ['fixture_busy']);
+
+    const starting = owner.run('start');
+    await Promise.race([stored, starting.then(() => assert.fail('Start returned before storing the initial key'))]);
+    const original = await clipboard.readText();
+    await other.run('copyKey');
+    assert.equal(await clipboard.readText(), original);
+    assert.match(other.notifications.at(-1).message, /window running the proxy/);
+    releaseStorage();
+    await starting;
+    assert.equal(keyWrites, 1);
+    await owner.run('copyKey');
+    const key = await clipboard.readText();
+    assert.match(key, /^[A-Za-z0-9_-]{43}$/);
+    await owner.run('copyKey');
+    assert.equal(await clipboard.readText(), key);
+    const unauthorized = await send('incorrect');
+    assert.equal(unauthorized.status, 401);
+    await unauthorized.text();
+    const overBudget = await send(key);
+    assert.equal(overBudget.status, 429);
+    assert.deepEqual(await overBudget.json(), { error: { code: 'fixture_busy' } });
+    assert.equal(attempts.length, 1);
+
+    await set('waitBudgetSeconds', 20);
+    await owner.run('start');
+    assert.match(owner.notifications.at(-1).message, /Run Stop, then Start/);
+    await owner.run('stop');
+    await owner.run('start');
+    const pending = send(key);
+    for (let attempt = 0; attempt < 200 && owner.logs.filter((line) => line.includes('Cooldown')).length < 2; attempt++) {
+      await sleep(10);
+    }
+    assert.equal(owner.logs.filter((line) => line.includes('Cooldown')).length, 2);
+    await other.run('cancelPendingRetries');
+    assert.match(other.notifications.at(-1).message, /window running the proxy/);
+    await other.run('stop');
+    assert.match(other.notifications.at(-1).message, /run Stop there/);
+    assert.equal(shared.get('rateLimitProxy.autoStart'), true);
+    assert.equal(await listening(port), true);
+    await owner.run('cancelPendingRetries');
+    assert.match(owner.notifications.at(-1).message, /Cancelled 1 pending proxy retry/);
+    const cancelled = await pending;
+    assert.equal(cancelled.status, 429);
+    await cancelled.text();
+    assert.equal(attempts.length, 2);
+
+    await owner.run('stop');
+    assert.equal(shared.get('rateLimitProxy.autoStart'), false);
+    await owner.run('start');
+    const success = await send(key);
+    assert.equal(success.status, 200);
+    assert.equal(await success.text(), 'fixture success');
+    assert.deepEqual(attempts, Array(3).fill('Bearer fixture-upstream-key'));
+    await owner.run('stop');
+    assert.equal(await listening(port), false);
+  } finally {
+    releaseStorage();
+    await Promise.all([owner.extension.deactivate(), other.extension.deactivate()]);
+    subscriptions.forEach((subscription) => subscription.dispose());
+    upstream.close();
+    upstream.closeAllConnections();
+  }
 }
 
 exports.run = async function run() {
@@ -24,23 +189,12 @@ exports.run = async function run() {
   const original = await clipboard.readText();
   const config = vscode.workspace.getConfiguration('rateLimitProxy');
   assert.equal(config.inspect('waitBudgetSeconds')?.defaultValue, 80);
-  // Use an isolated user profile and a port other than the production default.
-  const port = 19427;
-  await config.update('port', port, vscode.ConfigurationTarget.Global);
   try {
-    await vscode.commands.executeCommand('rateLimitProxy.copyEndpoint');
-    assert.equal(await clipboard.readText(), `http://127.0.0.1:${port}/v1/chat/completions`);
-    await vscode.commands.executeCommand('rateLimitProxy.copyKey');
-    const key = await clipboard.readText();
-    assert.match(key, /^[A-Za-z0-9_-]{43}$/);
-    await vscode.commands.executeCommand('rateLimitProxy.copyKey');
-    assert.equal(await clipboard.readText(), key);
     await vscode.commands.executeCommand('rateLimitProxy.start');
-    assert.equal(await listening(port), false, 'a clean profile with no provider credential must not bind');
-    await vscode.commands.executeCommand('rateLimitProxy.stop');
-    assert.equal(await listening(port), false);
+    assert.equal(await listening(17861), false, 'a clean profile with no provider credential must not bind');
+    await configuredHost(config, clipboard);
   } finally {
     await clipboard.writeText(original);
   }
-  console.log('Extension-host smoke passed: commands, stable local SecretStorage key and start/stop safety.');
+  console.log('Extension-host smoke passed: setup, authenticated proxy, wait budget and owner-only commands.');
 };

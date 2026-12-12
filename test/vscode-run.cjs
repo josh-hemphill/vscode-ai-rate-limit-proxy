@@ -2,6 +2,7 @@ const path = require('node:path');
 const { mkdtemp, mkdir, rm, writeFile } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { runTests } = require('@vscode/test-electron');
+const { createCertificate } = require('./helpers/tls.cjs');
 
 async function main() {
   const extensionDevelopmentPath = path.resolve(__dirname, '..');
@@ -21,7 +22,10 @@ async function main() {
       'security.workspace.trust.enabled': false,
       'update.mode': 'none',
     }));
-    const runEnv = { COPILOT_HOME: path.join(temp, 'copilot') };
+    const { cert } = createCertificate(temp);
+    const runEnv = { COPILOT_HOME: path.join(temp, 'copilot'), RATE_LIMIT_PROXY_TEST_CERT_DIR: temp };
+    // Node reads the CA file when the host process starts.
+    process.env.NODE_EXTRA_CA_CERTS = cert;
     if (process.platform === 'linux') runEnv.XDG_RUNTIME_DIR = runtimeDir;
     await runTests({
       vscodeExecutablePath: process.env.VSCODE_EXECUTABLE_PATH,
