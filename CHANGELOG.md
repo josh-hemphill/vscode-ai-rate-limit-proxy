@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-14
+
+- Configure the response-header wait budget in VS Code or the standalone proxy. The default remains 80 seconds.
+- Keep local key copying, stopping the listener, and cancelling retries with the VS Code window that runs the proxy.
+- Recover from failed automatic startup, and get actionable guidance for malformed settings and missing standalone credentials.
+- Report stalled local uploads as HTTP 408 and document a provider-free HTTPS walkthrough for debugging.
+
+### Commits
+
+- Align cooldown help and malformed settings recovery
+- Make failed automatic startup recoverable
+- Fix proxy ownership and setup recovery
+- Keep the active proxy key consistent across competing starts
+- Validate standalone wait budget before numeric conversion
+- Make the proxy wait budget configurable
+
 ## [0.1.1] - 2026-12-10
 
 - Fix local authentication when VS Code sends a valid bearer key alongside the legacy key template.
