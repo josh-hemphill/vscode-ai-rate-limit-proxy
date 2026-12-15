@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import * as vscode from 'vscode';
-import { loopback, route, startProxy, upstreamHeader, validateUpstream, validateWaitBudgetSeconds } from './proxy';
+import { defaultWaitBudgetSeconds, loopback, route, startProxy, upstreamHeader, validateUpstream, validateWaitBudgetSeconds } from './proxy';
 import { describeProxyEvent } from './logging';
 import type { ProxyConfig, ProxyEvent, RunningProxy } from './proxy';
 
@@ -14,6 +14,8 @@ class SetupError extends Error {
     super(message);
   }
 }
+
+class WaitBudgetError extends SetupError {}
 
 function configuration() {
   return vscode.workspace.getConfiguration(namespace);
@@ -36,9 +38,9 @@ function configuredPort(): number {
 
 function configuredWaitBudget(): number {
   try {
-    return validateWaitBudgetSeconds(userSetting<unknown>('waitBudgetSeconds'));
+    return validateWaitBudgetSeconds(userSetting<unknown>('waitBudgetSeconds') ?? defaultWaitBudgetSeconds);
   } catch (error) {
-    throw new SetupError((error as Error).message);
+    throw new WaitBudgetError(`Check rateLimitProxy.waitBudgetSeconds in User Settings. ${(error as Error).message}`);
   }
 }
 
@@ -262,8 +264,10 @@ export function activate(context: vscode.ExtensionContext): void {
     output.info(message);
     const actions: string[] = [];
     if (error instanceof SetupError && error.offerConfigure) actions.push('Configure');
+    if (error instanceof WaitBudgetError) actions.push('Open Wait Budget Settings');
     if (automatic) actions.push('Disable Automatic Start');
     void vscode.window.showErrorMessage(message, ...actions).then((choice) => {
+      if (choice === 'Open Wait Budget Settings') return vscode.commands.executeCommand(namespace + '.openWaitBudget');
       if (choice === 'Configure') return vscode.commands.executeCommand(namespace + '.configure');
       if (choice === 'Disable Automatic Start') return vscode.commands.executeCommand(namespace + '.disableAutoStart');
       return undefined;
@@ -281,6 +285,9 @@ export function activate(context: vscode.ExtensionContext): void {
       })));
   }
 
+  register('openWaitBudget', async () => {
+    await vscode.commands.executeCommand('workbench.action.openSettings', '@id:rateLimitProxy.waitBudgetSeconds');
+  });
   register('configure', async () => {
     if (!usableDesktop()) throw new SetupError('Use a trusted local desktop VS Code workspace.');
     await configure(context);
