@@ -66,13 +66,13 @@ async function configuredHost(config, clipboard) {
     assert.fail('The expected extension state was not reached');
   }
 
-  function windowFixture(id, chooseErrorAction) {
+  function windowFixture(id, chooseErrorAction, workspace = vscode.workspace) {
     const notifications = [];
     const logs = [];
     const endpointPrompts = [];
     const extension = loadExtension({
       env: vscode.env,
-      workspace: vscode.workspace,
+      workspace,
       UIKind: vscode.UIKind,
       StatusBarAlignment: vscode.StatusBarAlignment,
       ConfigurationTarget: vscode.ConfigurationTarget,
@@ -192,6 +192,42 @@ async function configuredHost(config, clipboard) {
     await owner.run('stop');
     assert.equal(await listening(port), false);
 
+    for (const invalid of [0, 1.5, 2147484]) {
+      await set('waitBudgetSeconds', invalid);
+      await owner.run('start');
+      const error = owner.notifications.at(-1);
+      assert.deepEqual(error.choices, ['Open Wait Budget Settings']);
+      assert.match(error.message, /rateLimitProxy\.waitBudgetSeconds in User Settings.*1 to 2147483/);
+      assert.equal(await listening(port), false);
+    }
+    await set('waitBudgetSeconds', undefined);
+    assert.equal(vscode.workspace.getConfiguration('rateLimitProxy').get('waitBudgetSeconds'), 80);
+
+    // Simulate an extension host missing the new setting's registration at startup.
+    shared.set('rateLimitProxy.autoStart', true);
+    const missing = windowFixture('auditMissingBudget', undefined, {
+      isTrusted: true,
+      getConfiguration: (section) => ({
+        inspect: (key) => key === 'waitBudgetSeconds' ? undefined : vscode.workspace.getConfiguration(section).inspect(key),
+      }),
+    });
+    await until(() => missing.logs.some((line) => line.includes('Listening')));
+    assert.equal(await listening(port), true);
+    await missing.run('stop');
+
+    // Even if the host reports workspace values, only User settings should apply.
+    const scoped = windowFixture('auditScope', undefined, {
+      isTrusted: true,
+      getConfiguration: (section) => ({
+        inspect: (key) => key === 'waitBudgetSeconds'
+          ? { defaultValue: 80, workspaceValue: 0, workspaceFolderValue: 0 }
+          : vscode.workspace.getConfiguration(section).inspect(key),
+      }),
+    });
+    await scoped.run('start');
+    assert.equal(await listening(port), true);
+    await scoped.run('stop');
+
     await set('upstreamUrl', 17);
     const malformed = windowFixture('auditMalformed', 'Configure');
     await malformed.run('start');
@@ -230,7 +266,7 @@ exports.run = async function run() {
   assert.ok(extension);
   await extension.activate();
   const commands = await vscode.commands.getCommands(true);
-  for (const name of ['configure', 'start', 'stop', 'disableAutoStart', 'cancelPendingRetries', 'copyEndpoint', 'copyKey']) {
+  for (const name of ['configure', 'openWaitBudget', 'start', 'stop', 'disableAutoStart', 'cancelPendingRetries', 'copyEndpoint', 'copyKey']) {
     assert.ok(commands.includes('rateLimitProxy.' + name), name);
   }
 
@@ -238,6 +274,8 @@ exports.run = async function run() {
   const original = await clipboard.readText();
   const config = vscode.workspace.getConfiguration('rateLimitProxy');
   assert.equal(config.inspect('waitBudgetSeconds')?.defaultValue, 80);
+  assert.equal(extension.packageJSON.contributes.configuration.properties['rateLimitProxy.waitBudgetSeconds'].scope, 'application');
+  await vscode.commands.executeCommand('rateLimitProxy.openWaitBudget');
   try {
     await vscode.commands.executeCommand('rateLimitProxy.start');
     assert.equal(await listening(17861), false, 'a clean profile with no provider credential must not bind');

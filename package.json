@@ -36,6 +36,11 @@
         "category": "AI Rate Limit Proxy"
       },
       {
+        "command": "rateLimitProxy.openWaitBudget",
+        "title": "Open Wait Budget Settings",
+        "category": "AI Rate Limit Proxy"
+      },
+      {
         "command": "rateLimitProxy.start",
         "title": "Start",
         "category": "AI Rate Limit Proxy"
@@ -105,7 +110,7 @@
           "maximum": 2147483,
           "default": 80,
           "scope": "application",
-          "description": "Total time in seconds to wait for response headers, including any retry. Restart the proxy after changing this setting."
+          "description": "Wait budget for response headers in seconds, including upload, queueing and any retry. Defaults to 80. Restart the proxy after changing this setting."
         },
         "rateLimitProxy.transientCodes": {
           "type": "array",
