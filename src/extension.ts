@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import * as vscode from 'vscode';
-import { defaultWaitBudgetSeconds, loopback, route, startProxy, upstreamHeader, validateUpstream, validateWaitBudgetSeconds } from './proxy';
+import { defaultStreamIdleSeconds, validateStreamIdleSeconds, defaultWaitBudgetSeconds, loopback, route, startProxy, upstreamHeader, validateUpstream, validateWaitBudgetSeconds } from './proxy';
 import { describeProxyEvent } from './logging';
 import type { ProxyConfig, ProxyEvent, RunningProxy } from './proxy';
 
@@ -188,6 +188,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   }
 
+  const warned = new Map<string, number>();
   function report(event: ProxyEvent): void {
     if (event.kind === 'cooldown') {
       const wait = event.waitMs;
@@ -195,7 +196,17 @@ export function activate(context: vscode.ExtensionContext): void {
       updateStatus();
       if (Number.isFinite(waitUntil)) ticker ??= setInterval(updateStatus, 1000);
     }
-    output.info(describeProxyEvent(event));
+    const line = describeProxyEvent(event);
+    output.info(line);
+    if (event.kind === 'stream-error' || (event.kind === 'complete' && event.completion === 'missing-marker')) {
+      const now = performance.now();
+      if (now < (warned.get(event.kind) ?? 0)) return;
+      warned.set(event.kind, now + 60_000);
+      const show = event.kind === 'complete' ? vscode.window.showInformationMessage : vscode.window.showWarningMessage;
+      void show('AI Rate Limit Proxy ' + line, 'Show Logs').then((action) => {
+        if (action === 'Show Logs') output.show();
+      });
+    }
   }
 
   async function start(): Promise<void> {
@@ -213,11 +224,17 @@ export function activate(context: vscode.ExtensionContext): void {
     const retry = readRetryPolicy();
     const port = configuredPort();
     const waitBudgetSeconds = configuredWaitBudget();
+    let streamIdleSeconds: number;
+    try {
+      streamIdleSeconds = validateStreamIdleSeconds(userSetting('streamIdleSeconds') ?? defaultStreamIdleSeconds);
+    } catch (error) {
+      throw new SetupError(`Check rateLimitProxy.streamIdleSeconds in User Settings. ${(error as Error).message}`);
+    }
     const savedKey = await context.secrets.get(storedLocalKey);
     const key = savedKey || randomBytes(32).toString('base64url');
     let proxy: RunningProxy;
     try {
-      proxy = await startProxy({ port, upstream: endpoint, auth, upstreamKey: credential.key, localKey: key, retry, waitBudgetSeconds }, { onEvent: report });
+      proxy = await startProxy({ port, upstream: endpoint, auth, upstreamKey: credential.key, localKey: key, retry, waitBudgetSeconds, streamIdleSeconds }, { onEvent: report });
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code === 'EADDRINUSE') {
         throw new SetupError(`Proxy port ${port} is in use. Stop the other listener or change the port and Custom Endpoint URL.`);

@@ -19,7 +19,7 @@ const upstreamKey = 'test-upstream-unique';
 const bytes = Buffer.from('{"model" : "test", "stream": true}');
 const transient = { error: { code: 'tokens_busy' } };
 const errorBytes = Buffer.from(JSON.stringify(transient));
-const shortLimits = { budgetMs: 1500, responseReserveMs: 100, inspectMs: 120, streamIdleMs: 140 };
+const shortLimits = { budgetMs: 1500, responseReserveMs: 100, inspectMs: 120, streamIdleMs: 140, bodyIdleMs: 140 };
 let temp, credentials, ca;
 
 before(() => {
@@ -502,7 +502,7 @@ test('a downstream socket that stops reading expires its write stall and release
   let closed, usedWriteBuffer;
   const settings = { limits: { requests: 1, writeStallMs: 100, streamIdleMs: 10_000 } };
   const chunk = Buffer.alloc(64 * 1024, 'x');
-  const { proxy, attempts } = await setup(t, (_req, res, count) => {
+  const { proxy, attempts, events } = await setup(t, (_req, res, count) => {
     if (count > 1) return res.end('recovered');
     res.on('close', () => { closed = true; });
     const fill = () => {
@@ -525,6 +525,7 @@ test('a downstream socket that stops reading expires its write stall and release
   // This peer never consumes its receive buffer.
   await until(() => closed, 2400);
   assert.ok(usedWriteBuffer);
+  assert.ok(events.some((event) => event.reason === 'write'));
   assert.equal((await begin(proxy.endpoint).result).body.toString(), 'recovered');
   assert.equal(attempts.length, 2);
 });
@@ -536,7 +537,7 @@ test('a 429 that stalls after inspection timeout relays its headers, then aborts
     res.on('close', () => { upstreamClosed = true; });
     res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '0' });
     res.write('{"error":');
-  }, { limits: { requests: 1, inspectMs: 60, streamIdleMs: 80 }, retry: { trustHeaderOnly429: true } });
+  }, { limits: { requests: 1, inspectMs: 60, bodyIdleMs: 80 }, retry: { trustHeaderOnly429: true } });
   await assert.rejects(begin(proxy.endpoint, { onHeaders: (response) => { status = response.statusCode; } }).result);
   await until(() => upstreamClosed);
   assert.equal(status, 429);
@@ -564,14 +565,15 @@ test('standalone names the required upstream setting in startup errors without e
 
 test('standalone rejects malformed and out-of-range wait budgets before startup', () => {
   const cli = path.resolve(__dirname, '../out/cli.js');
-  const name = 'RATE_LIMIT_PROXY_WAIT_BUDGET_SECONDS';
-  for (const value of ['', '0', '2147484', 'Infinity', '0x50', '8e1', '1.0000000000000001', '2147483.0000000001']) {
+  for (const name of ['RATE_LIMIT_PROXY_STREAM_IDLE_SECONDS', 'RATE_LIMIT_PROXY_WAIT_BUDGET_SECONDS']) {
+    for (const value of ['', '0', '2147484', 'Infinity', '0x50', '8e1', '1.0000000000000001', '2147483.0000000001']) {
     const result = spawnSync(process.execPath, [cli], {
       env: { [name]: value },
       encoding: 'utf8',
     });
     assert.equal(result.status, 1, value);
     assert.match(result.stderr, new RegExp(`^${name}`), value);
+    }
   }
 });
 
@@ -620,8 +622,68 @@ test('standalone entry point starts the shared proxy, retries over HTTPS and han
     assert.deepEqual(exitStatus, [0, null]);
     assert.ok(logs.includes('Stopped the proxy.'));
   }
-  assert.ok(logs.some((line) => line.startsWith('Proxy HTTP 401.')));
-  assert.ok(logs.some((line) => line.startsWith('Upstream HTTP 401.')));
-  assert.ok(logs.includes('Replaying request after cooldown.'));
+  assert.ok(logs.some((line) => line.includes('Proxy HTTP 401.')));
+  assert.ok(logs.some((line) => line.includes('Upstream HTTP 401.')));
+  assert.ok(logs.some((line) => line.endsWith('Replaying request after cooldown.')));
   for (const secret of [localKey, upstreamKey, 'version=fixture']) assert.ok(!logs.join('\n').includes(secret));
+});
+
+test('a quiet parent survives both a completed and a cancelled child and permits another turn', async (t) => {
+  const done = 'data: [DONE]\r\n\r\n';
+  const tool = 'data: {"choices":[{"finish_reason":"tool_calls"}]}\n\n';
+  let parent;
+  const { proxy, attempts, events } = await setup(t, (_req, res, count) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+    res.write(tool);
+    if (count === 1) parent = res;
+    else if (count !== 3) res.end(done);
+  }, { limits: { streamIdleMs: 1500, bodyIdleMs: 60 } });
+  const first = begin(proxy.endpoint);
+  await until(() => parent);
+  assert.equal((await begin(proxy.endpoint).result).body.toString(), tool + done);
+  const child = begin(proxy.endpoint, { onChunk: () => child.cancel() });
+  await assert.rejects(child.result);
+  await until(() => events.some(e => e.kind === 'cancelled'));
+  await sleep(100);
+  parent.end(done);
+  assert.equal((await first.result).body.toString(), tool + done);
+  assert.equal((await begin(proxy.endpoint).result).status, 200);
+  assert.equal(attempts.length, 4);
+  for (const entry of attempts) assert.deepEqual(entry.body, bytes);
+  assert.deepEqual(events.filter(e => e.completion === 'done').map(e => e.requestId), [2, 1, 4]);
+  assert.deepEqual(events.filter(e => e.kind === 'cancelled').map(e => e.requestId), [3]);
+  assert.ok(!events.some(e => e.kind === 'stream-error'));
+});
+
+test('clean missing marker is advisory, idle and transport failure are distinct and never replay', async (t) => {
+  const text = 'data: {"private":"secret payload"}\n\n';
+  const { proxy, attempts, events } = await setup(t, (_req, res, count) => {
+    res.writeHead(200, { 'content-type': 'Text/Event-Stream' });
+    res.write(text);
+    if (count === 1) res.end();
+    if (count === 3) setTimeout(() => res.destroy(), 20);
+    if (count === 4) res.end('data: [DONE]\n\n');
+  }, { limits: { requests: 1 } });
+  assert.equal((await begin(proxy.endpoint).result).body.toString(), text);
+  await assert.rejects(begin(proxy.endpoint).result);
+  await assert.rejects(begin(proxy.endpoint).result);
+  assert.equal((await begin(proxy.endpoint).result).status, 200);
+  assert.deepEqual(events.filter(e => e.completion || e.reason).map(e => e.completion || e.reason),
+    ['missing-marker', 'idle', 'interrupted', 'done']);
+  assert.equal(attempts.length, 4);
+  assert.doesNotMatch(JSON.stringify(events), /secret payload|fixture|test-upstream/);
+});
+
+test('completion marker handles byte boundaries, long lines, multiline data and unterminated events', () => {
+  const { CompletionMarker } = require('../out/completion');
+  for (const [text, expected] of [
+    ['\ufeffdata: [DONE]\r\n\r\n', true], ['data:[DONE]\r\r', true],
+    ['data: x\ndata: [DONE]\n\n', false], ['data: [DONE]\n', false],
+    ['data: [DONE]suffix\n\n', false], [': data: [DONE]\n\n', false],
+    ['data: ' + 'x'.repeat(50000) + '\n\ndata: [DONE]\n\n', true],
+  ]) {
+    const marker = new CompletionMarker();
+    for (const byte of Buffer.from(text)) marker.push(Buffer.from([byte]));
+    assert.equal(marker.seen, expected);
+  }
 });

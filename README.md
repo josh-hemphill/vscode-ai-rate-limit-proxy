@@ -18,6 +18,17 @@ Copy the local key from the window running the proxy, after **Start** completes.
 
 **Start** enables automatic start on the next eligible VS Code launch. **Stop** in the window that owns the listener closes it and disables automatic start. Use **AI Rate Limit Proxy: Disable Automatic Start** to turn off future startup after a failed launch or while leaving a running listener active. You can also select that action in the automatic-start error notification. Provider, port, wait budget, and retry rule changes apply on the next stop/start. To switch back, select your previous model and stop or disable the proxy extension.
 
+## If a chat stops after a tool or sub-agent finishes
+
+Open **AI Rate Limit Proxy: Show Status and Logs**. Match lines by request number within one run. Overlapping requests have independent lifetimes. The proxy cannot tell which request belongs to which agent.
+
+- **SSE completed with [DONE]** means the provider sent the Chat Completions end marker. If no new request arrives after a tool finishes, check Chat and Copilot logs. The proxy cannot start another turn.
+- **SSE ended without [DONE]** is advisory. Some providers omit the marker even on normal HTTP completion. Only successful, uncompressed SSE is inspected for this marker. Bytes are forwarded unchanged.
+- **Client cancelled** means the downstream connection closed. **Response interrupted** indicates a broken transfer. **Client stopped reading** indicates a stalled write. The proxy never replays a committed stream.
+- **Upstream response stopped sending data** means a read timed out. Successful event streams now allow 300 seconds of silence after headers or between chunks, up from 30. Adjust User Settings `rateLimitProxy.streamIdleSeconds` (whole seconds from 1 to 2147483) and restart the proxy. Other responses still have a 30-second read limit. The separate wait budget applies before headers. VS Code and providers may have shorter timeouts.
+
+The proxy shows at most one interruption warning and one missing-marker advisory per minute. A local HTTPS simulation reproduced the previous 30-second cutoff during a quiet parent stream. This does not establish why a particular live chat ended.
+
 ## Retry rules
 
 - Configure classification before relying on retries. The proxy retries a 429 only when it has a usable delay and either a configured transient code or an explicitly trusted delay signal. **Trust Header Only 429** and **Trust JSON Seconds 429** can authorize a retry when the code is absent or unknown. Enable either option only when the provider documents that the signal itself means a transient rejection before generation. A recognized terminal code always prevents a retry.
@@ -42,6 +53,7 @@ Run `pnpm proxy` to build and start the loopback listener. Process environment v
 
 | Optional variable | Default or format |
 | --- | --- |
+| `RATE_LIMIT_PROXY_STREAM_IDLE_SECONDS` | `300`. Whole seconds between successful SSE chunks. |
 | `RATE_LIMIT_PROXY_PORT` | `17861` |
 | `RATE_LIMIT_PROXY_WAIT_BUDGET_SECONDS` | `80`. Use decimal digits for whole seconds. |
 | `RATE_LIMIT_PROXY_UPSTREAM_AUTH` | `bearer`, `api-key`, or `x-api-key` |

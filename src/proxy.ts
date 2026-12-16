@@ -5,6 +5,7 @@ import type { IncomingHttpHeaders, IncomingMessage, OutgoingHttpHeaders, ServerR
 import { Agent, request as httpsRequest } from 'node:https';
 import type { Socket } from 'node:net';
 import { finished } from 'node:stream/promises';
+import { CompletionMarker } from './completion';
 import { DispatchQueue, DispatchUnavailable } from './dispatch';
 import { cooldownDeadline, retryDelay } from './retry';
 import type { RetryPolicy } from './retry';
@@ -22,11 +23,27 @@ export function validateWaitBudgetSeconds(value: unknown): number {
   return value;
 }
 
-export type ProxyEvent =
+export const defaultStreamIdleSeconds = 300;
+
+export function validateStreamIdleSeconds(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > maxWaitBudgetSeconds) {
+    throw new RangeError(`Set the stream idle timeout to a whole number of seconds from 1 to ${maxWaitBudgetSeconds}.`);
+  }
+  return value;
+}
+
+type StreamFailure = 'idle' | 'write' | 'interrupted';
+type Completion = 'http' | 'done' | 'missing-marker';
+
+export type ProxyEvent = { readonly requestId: number } & EventDetail;
+type EventDetail = (
+  | { readonly kind: 'accepted' }
+  | { readonly kind: 'complete'; readonly completion: Completion }
+  | { readonly kind: 'stream-error'; readonly reason: StreamFailure }
   | { readonly kind: 'cooldown'; readonly waitMs: number }
-  | { readonly kind: 'replay' | 'cancelled' | 'stream-error' }
+  | { readonly kind: 'replay' | 'cancelled' }
   | { readonly kind: 'response'; readonly status: number; readonly source: 'upstream' }
-  | { readonly kind: 'response'; readonly status: number; readonly source: 'local'; readonly detail: string };
+  | { readonly kind: 'response'; readonly status: number; readonly source: 'local'; readonly detail: string });
 
 export interface ProxyConfig {
   readonly port: number;
@@ -35,6 +52,7 @@ export interface ProxyConfig {
   readonly upstreamKey: string;
   readonly localKey: string;
   readonly retry: RetryPolicy;
+  readonly streamIdleSeconds?: number;
   readonly waitBudgetSeconds?: number;
 }
 
@@ -43,7 +61,8 @@ const defaults = {
   responseReserveMs: 5_000,
   uploadMs: 10_000,
   inspectMs: 1_000,
-  streamIdleMs: 30_000,
+  streamIdleMs: defaultStreamIdleSeconds * 1000,
+  bodyIdleMs: 30_000,
   writeStallMs: 15_000,
   headerMs: 5_000,
   keepAliveMs: 5_000,
@@ -248,31 +267,55 @@ async function inspect429(
   }
 }
 
+class StreamTimeout extends Error {
+  constructor(readonly reason: 'idle' | 'write') { super(reason); }
+}
+
+async function bounded<T>(ms: number, reason: 'idle' | 'write', signal: AbortSignal,
+  task: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const timer = timedFailure(ms, new StreamTimeout(reason));
+  const combined = AbortSignal.any([signal, timer.signal]);
+  try {
+    return await task(combined);
+  } catch (error) {
+    throw combined.aborted ? combined.reason : error;
+  } finally {
+    timer.clear();
+  }
+}
+
 async function relay(
   upstream: IncomingMessage, reader: BodyReader, response: ServerResponse, prefix: Buffer[],
   signal: AbortSignal, limits: typeof defaults,
-): Promise<void> {
+): Promise<Completion> {
+  const status = upstream.statusCode!;
+  const sse = status >= 200 && status < 300
+    && upstream.headers['content-type']?.split(';')[0].trim().toLowerCase() === 'text/event-stream';
+  const marker = sse && (upstream.headers['content-encoding'] ?? 'identity').toLowerCase() === 'identity'
+    ? new CompletionMarker() : undefined;
   const write = async (chunk: Buffer) => {
+    marker?.push(chunk);
     if (!response.write(chunk)) {
-      const writeSignal = AbortSignal.any([signal, AbortSignal.timeout(limits.writeStallMs)]);
-      await once(response, 'drain', { signal: writeSignal });
+      await bounded(limits.writeStallMs, 'write', signal, (signal) => once(response, 'drain', { signal }));
     }
   };
 
   signal.throwIfAborted();
-  response.writeHead(upstream.statusCode!, responseHeaders(upstream));
+  response.writeHead(status, responseHeaders(upstream));
   response.flushHeaders();
 
   for (const chunk of prefix) await write(chunk);
   while (true) {
-    const readSignal = AbortSignal.any([signal, AbortSignal.timeout(limits.streamIdleMs)]);
-    const result = await reader.next(readSignal);
+    const result = await bounded(sse ? limits.streamIdleMs : limits.bodyIdleMs, 'idle', signal, (s) => reader.next(s));
     if (result.done) break;
     await write(result.value);
   }
   if (!upstream.complete) throw new Error('Truncated upstream response');
   response.end();
-  await awaitWriteCompletion(response, signal, limits.writeStallMs);
+  await bounded(limits.writeStallMs, 'write', signal, (signal) => finished(response, {
+    readable: false, cleanup: true, signal,
+  }));
+  return !marker ? 'http' : marker.seen ? 'done' : 'missing-marker';
 }
 
 function awaitWriteCompletion(response: ServerResponse, signal: AbortSignal, timeoutMs: number): Promise<void> {
@@ -295,7 +338,8 @@ export async function startProxy(config: ProxyConfig, options: StartOptions = {}
   const key = Buffer.from(config.localKey);
   if (!key.length) throw new Error('A local API key is required.');
   const budgetMs = validateWaitBudgetSeconds(config.waitBudgetSeconds ?? defaultWaitBudgetSeconds) * 1000;
-  const limits = { ...defaults, budgetMs, ...options.limits };
+  const streamIdleMs = validateStreamIdleSeconds(config.streamIdleSeconds ?? defaultStreamIdleSeconds) * 1000;
+  const limits = { ...defaults, budgetMs, streamIdleMs, ...options.limits };
   const agent = new Agent({ keepAlive: true, maxSockets: limits.requests, ca: options.ca });
   const sockets = new Set<Socket>();
   const pendingRetries = new Set<AbortController>();
@@ -304,7 +348,7 @@ export async function startProxy(config: ProxyConfig, options: StartOptions = {}
   let cooldown = 0;
   let active = 0;
   const dispatch = new DispatchQueue(now, () => cooldown);
-  const event = (message: ProxyEvent) => options.onEvent?.(message);
+  let sequence = 0;
 
   const server = createServer({
     headersTimeout: limits.headerMs,
@@ -316,6 +360,8 @@ export async function startProxy(config: ProxyConfig, options: StartOptions = {}
   server.maxConnections = limits.sockets;
 
   async function handle(request: IncomingMessage, response: ServerResponse, expectContinue: boolean): Promise<void> {
+    const requestId = ++sequence;
+    const event = (message: EventDetail) => options.onEvent?.({ requestId, ...message });
     const closeEarly = { connection: 'close' };
     const rejectLocal = (failure: ProxyFailure, headers: OutgoingHttpHeaders = closeEarly) => {
       event({ kind: 'response', status: failure.status, source: 'local', detail: failure.message });
@@ -343,6 +389,7 @@ export async function startProxy(config: ProxyConfig, options: StartOptions = {}
     }
 
     active++;
+    event({ kind: 'accepted' });
     const client = new AbortController();
     const cancel = () => { if (!response.writableFinished) client.abort(); };
     response.once('close', cancel);
@@ -458,7 +505,8 @@ export async function startProxy(config: ProxyConfig, options: StartOptions = {}
           beforeResponse.throwIfAborted();
           headerTimer.clear();
           event({ kind: 'response', status: upstream!.statusCode!, source: 'upstream' });
-          await relay(upstream!, stream.reader, response, stream.prefix, lifetime, limits);
+          const completion = await relay(upstream!, stream.reader, response, stream.prefix, lifetime, limits);
+          event({ kind: 'complete', completion });
           return;
         }
       }
@@ -468,7 +516,7 @@ export async function startProxy(config: ProxyConfig, options: StartOptions = {}
         rejectLocal(failure, request.complete ? {} : closeEarly);
         await finishWrite();
       } else {
-        if (!lifetime.aborted && response.headersSent) event({ kind: 'stream-error' });
+        if (!lifetime.aborted && response.headersSent) event({ kind: 'stream-error', reason: error instanceof StreamTimeout ? error.reason : 'interrupted' });
         if (!response.destroyed) response.destroy();
       }
     } finally {
