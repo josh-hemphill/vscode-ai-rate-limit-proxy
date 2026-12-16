@@ -1,7 +1,9 @@
 import type { ProxyEvent } from './proxy';
 
 export function describeProxyEvent(event: ProxyEvent): string {
-  return `#${event.requestId} ${detail(event)}`;
+  const route = event.profile ?? 'default';
+  const slot = event.slot ? ' key ' + event.slot : '';
+  return `[${route}${slot}] #${event.requestId} ${detail(event)}`;
 }
 
 function detail(event: ProxyEvent): string {

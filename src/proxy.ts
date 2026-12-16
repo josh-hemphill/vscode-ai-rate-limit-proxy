@@ -35,7 +35,7 @@ export function validateStreamIdleSeconds(value: unknown): number {
 type StreamFailure = 'idle' | 'write' | 'interrupted';
 type Completion = 'http' | 'done' | 'missing-marker';
 
-export type ProxyEvent = { readonly requestId: number } & EventDetail;
+export type ProxyEvent = { readonly requestId: number; readonly profile?: string; readonly slot?: number } & EventDetail;
 type EventDetail = (
   | { readonly kind: 'accepted' }
   | { readonly kind: 'complete'; readonly completion: Completion }
@@ -45,16 +45,27 @@ type EventDetail = (
   | { readonly kind: 'response'; readonly status: number; readonly source: 'upstream' }
   | { readonly kind: 'response'; readonly status: number; readonly source: 'local'; readonly detail: string });
 
-export interface ProxyConfig {
-  readonly port: number;
+export interface Endpoint {
+  readonly id?: string;
   readonly upstream: string;
   readonly auth: 'bearer' | 'api-key' | 'x-api-key';
-  readonly upstreamKey: string;
+  readonly keys: readonly string[];
   readonly localKey: string;
   readonly retry: RetryPolicy;
+}
+
+export interface ListenerSettings {
+  readonly port: number;
   readonly streamIdleSeconds?: number;
   readonly waitBudgetSeconds?: number;
 }
+
+export interface ProxyConfig extends ListenerSettings, Omit<Endpoint, 'keys' | 'id'> {
+  readonly upstreamKey: string;
+}
+
+export const validId = (id: string) => /^[a-z][a-z0-9-]{0,31}$/.test(id) && id !== 'default';
+export const pathFor = (id?: string) => id === undefined ? route : '/profiles/' + id + route;
 
 const defaults = {
   budgetMs: defaultWaitBudgetSeconds * 1000,
@@ -82,7 +93,7 @@ interface StartOptions {
 
 export interface RunningProxy {
   readonly endpoint: string;
-  cancelPendingRetries(): number;
+  cancelPendingRetries(profile?: string): number;
   stop(): Promise<void>;
 }
 
@@ -332,22 +343,62 @@ function timedFailure(ms: number, error: Error): { signal: AbortSignal; clear():
   return { signal: controller.signal, clear: () => clearTimeout(timer) };
 }
 
-export async function startProxy(config: ProxyConfig, options: StartOptions = {}): Promise<RunningProxy> {
-  const url = validateUpstream(config.upstream);
-  const auth = upstreamHeader(config.auth, config.upstreamKey);
-  const key = Buffer.from(config.localKey);
-  if (!key.length) throw new Error('A local API key is required.');
+export function startProxy(config: ProxyConfig, options: StartOptions = {}): Promise<RunningProxy> {
+  return startListener(config, [{ ...config, keys: [config.upstreamKey] }], options);
+}
+
+export function validateEndpoints(endpoints: readonly Endpoint[]): void {
+  const paths = new Set<string>();
+  const local = new Set<string>();
+  const credentials = new Set<string>();
+  if (!endpoints.length || endpoints.filter(e => e.id !== undefined).length > 8) throw new Error('Invalid endpoint count.');
+  for (const endpoint of endpoints) {
+    const { id, keys, localKey, auth } = endpoint;
+    const path = pathFor(id);
+    if ((id !== undefined && !validId(id)) || paths.has(path)) throw new Error('Invalid or duplicate route.');
+    paths.add(path);
+    if (!/^[!-~]+$/.test(localKey) || local.has(localKey)) throw new Error('Invalid or duplicate local key.');
+    local.add(localKey);
+    const url = validateUpstream(endpoint.upstream).href;
+    if (!['bearer', 'api-key', 'x-api-key'].includes(auth) || keys.length < 1 || keys.length > 8) {
+      throw new Error('Invalid key pool.');
+    }
+    for (const key of keys) {
+      upstreamHeader(auth, key);
+      const identity = JSON.stringify([url, key]);
+      if (credentials.has(identity)) throw new Error('Duplicate upstream key for the same endpoint.');
+      credentials.add(identity);
+    }
+  }
+}
+
+export async function startListener(
+  config: ListenerSettings, endpoints: readonly Endpoint[], options: StartOptions = {},
+): Promise<RunningProxy> {
+  validateEndpoints(endpoints);
   const budgetMs = validateWaitBudgetSeconds(config.waitBudgetSeconds ?? defaultWaitBudgetSeconds) * 1000;
   const streamIdleMs = validateStreamIdleSeconds(config.streamIdleSeconds ?? defaultStreamIdleSeconds) * 1000;
   const limits = { ...defaults, budgetMs, streamIdleMs, ...options.limits };
-  const agent = new Agent({ keepAlive: true, maxSockets: limits.requests, ca: options.ca });
   const sockets = new Set<Socket>();
-  const pendingRetries = new Set<AbortController>();
   const closing = new AbortController();
   const now = () => performance.now();
-  let cooldown = 0;
   let active = 0;
-  const dispatch = new DispatchQueue(now, () => cooldown);
+  const routes = new Map(endpoints.map(endpoint => [pathFor(endpoint.id), {
+    id: endpoint.id,
+    url: validateUpstream(endpoint.upstream),
+    key: Buffer.from(endpoint.localKey),
+    retry: endpoint.retry,
+    lanes: endpoint.keys.map(key => ({
+      auth: upstreamHeader(endpoint.auth, key),
+      agent: new Agent({ keepAlive: true, maxSockets: limits.requests, maxFreeSockets: 1, ca: options.ca }),
+    })),
+    dispatch: new DispatchQueue(now, endpoint.keys.length),
+    active: 0,
+    pendingRetries: new Set<AbortController>(),
+  }]));
+  const destroyAgents = () => {
+    for (const target of routes.values()) for (const lane of target.lanes) lane.agent.destroy();
+  };
   let sequence = 0;
 
   const server = createServer({
@@ -361,13 +412,17 @@ export async function startProxy(config: ProxyConfig, options: StartOptions = {}
 
   async function handle(request: IncomingMessage, response: ServerResponse, expectContinue: boolean): Promise<void> {
     const requestId = ++sequence;
-    const event = (message: EventDetail) => options.onEvent?.({ requestId, ...message });
+    const target = routes.get(request.url ?? '');
+    let index: number | undefined;
+    const event = (message: EventDetail) => options.onEvent?.({
+      requestId, profile: target?.id, slot: index === undefined ? undefined : index + 1, ...message,
+    });
     const closeEarly = { connection: 'close' };
     const rejectLocal = (failure: ProxyFailure, headers: OutgoingHttpHeaders = closeEarly) => {
       event({ kind: 'response', status: failure.status, source: 'local', detail: failure.message });
       sendFailure(response, failure, headers);
     };
-    if (request.headers.host !== `${loopback}:${port}` || request.url !== route) {
+    if (request.headers.host !== `${loopback}:${port}` || !target) {
       rejectLocal(new ProxyFailure(404, 'Unknown proxy endpoint.'));
       return;
     }
@@ -375,6 +430,7 @@ export async function startProxy(config: ProxyConfig, options: StartOptions = {}
       rejectLocal(new ProxyFailure(405, 'Only POST is supported.'), { ...closeEarly, allow: 'POST' });
       return;
     }
+    const { url, key, dispatch, pendingRetries } = target;
     const explicitKey = request.headers[localKeyHeader];
     const bearer = /^Bearer ([^ ]+)$/i.exec(request.headers.authorization ?? '')?.[1];
     // Some Custom Endpoint clients send the legacy custom header without interpolating it.
@@ -383,12 +439,13 @@ export async function startProxy(config: ProxyConfig, options: StartOptions = {}
       rejectLocal(new ProxyFailure(401, 'Use the local proxy API key in the Custom Endpoint configuration.'));
       return;
     }
-    if (active >= limits.requests) {
+    if (target.active >= limits.requests || active >= 16) {
       rejectLocal(new ProxyFailure(503, 'Local proxy capacity is full.'));
       return;
     }
 
     active++;
+    target.active++;
     event({ kind: 'accepted' });
     const client = new AbortController();
     const cancel = () => { if (!response.writableFinished) client.abort(); };
@@ -422,13 +479,13 @@ export async function startProxy(config: ProxyConfig, options: StartOptions = {}
       } finally {
         uploadTimer.clear();
       }
-      const headers = forwardHeaders(request, body, auth);
       let retained: Buffered429 | undefined;
       for (let attempt = 0; attempt < 2; attempt++) {
-        let release: () => void;
+        let release: (until: number) => void;
+        let cooldown = 0;
         try {
           const waitSignal = pendingRetry ? AbortSignal.any([lifetime, pendingRetry.signal]) : lifetime;
-          release = await dispatch.enter(deadline - (attempt ? limits.responseReserveMs : 0), waitSignal);
+          ({ index, release } = await dispatch.enter(deadline - (attempt ? limits.responseReserveMs : 0), waitSignal, index));
         } catch (error) {
           lifetime.throwIfAborted();
           if (pendingRetry?.signal.aborted && retained) {
@@ -460,6 +517,8 @@ export async function startProxy(config: ProxyConfig, options: StartOptions = {}
             else event({ kind: 'replay' });
           }
           if (!terminal) {
+            const { auth, agent } = target.lanes[index];
+            const headers = forwardHeaders(request, body, auth);
             upstream = await getResponse(url, headers, body, agent, beforeResponse);
             const status = upstream.statusCode!;
             const reader = new BodyReader(upstream);
@@ -472,7 +531,7 @@ export async function startProxy(config: ProxyConfig, options: StartOptions = {}
                 beforeResponse.throwIfAborted();
                 if (inspection.complete) {
                   retained = { headers: responseHeaders(upstream), body: Buffer.concat(inspection.chunks) };
-                  const delay = retryDelay(upstream.rawHeaders, retained.body, config.retry);
+                  const delay = retryDelay(upstream.rawHeaders, retained.body, target.retry);
                   if (delay !== undefined) {
                     cooldown = Math.max(cooldown, cooldownDeadline(now(), delay));
                     event({ kind: 'cooldown', waitMs: cooldown - now() });
@@ -495,7 +554,7 @@ export async function startProxy(config: ProxyConfig, options: StartOptions = {}
             }
           }
         } finally {
-          release();
+          release(cooldown);
         }
         if (terminal) {
           await return429(terminal);
@@ -525,6 +584,7 @@ export async function startProxy(config: ProxyConfig, options: StartOptions = {}
       if (upstream && !upstream.readableEnded) upstream.destroy();
       response.off('close', cancel);
       active--;
+      target.active--;
       if (client.signal.aborted) event({ kind: 'cancelled' });
     }
   }
@@ -552,15 +612,15 @@ export async function startProxy(config: ProxyConfig, options: StartOptions = {}
     });
     port = (server.address() as { port: number }).port;
   } catch (error) {
-    agent.destroy();
+    destroyAgents();
     throw error;
   }
 
   let stopped: Promise<void> | undefined;
   return {
-    endpoint: `http://${loopback}:${port}${route}`,
-    cancelPendingRetries() {
-      const eligible = [...pendingRetries].filter((pending) => !pending.signal.aborted);
+    endpoint: `http://${loopback}:${port}${pathFor(endpoints[0].id)}`,
+    cancelPendingRetries(profile) {
+      const eligible = [...(routes.get(pathFor(profile))?.pendingRetries ?? [])].filter(p => !p.signal.aborted);
       for (const pending of eligible) pending.abort();
       return eligible.length;
     },
@@ -569,7 +629,7 @@ export async function startProxy(config: ProxyConfig, options: StartOptions = {}
         closing.abort();
         server.close(() => resolve());
         for (const socket of sockets) socket.destroy();
-        agent.destroy();
+        destroyAgents();
       });
     },
   };

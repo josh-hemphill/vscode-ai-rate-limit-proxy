@@ -47,8 +47,10 @@ async function configuredHost(config, clipboard) {
   const firstWrite = new Promise((resolve) => { releaseStorage = resolve; });
   const context = {
     subscriptions,
+    globalStorageUri: { fsPath: process.env.RATE_LIMIT_PROXY_TEST_CERT_DIR },
     secrets: {
       async get(key) { return shared.get(key); },
+      async delete(key) { shared.delete(key); },
       async store(key, value) {
         if (key === 'rateLimitProxy.localKey' && ++keyWrites === 1) {
           storageEntered();
@@ -77,6 +79,9 @@ async function configuredHost(config, clipboard) {
     const notifications = [];
     const logs = [];
     const endpointPrompts = [];
+    const inputs = [];
+    const picks = [];
+    let confirmation;
     const extension = loadExtension({
       env: vscode.env,
       workspace,
@@ -92,16 +97,23 @@ async function configuredHost(config, clipboard) {
       window: {
         createStatusBarItem: vscode.window.createStatusBarItem,
         async showInputBox({ password, value }) {
+          if (inputs.length) return inputs.shift();
           if (password) return 'fixture-upstream-key';
           endpointPrompts.push(value);
           return upstreamUrl;
         },
-        showQuickPick: async (choices) => choices[0],
+        showQuickPick: async (choices) => {
+          const index = picks.shift() ?? 0;
+          return choices[index];
+        },
         async showErrorMessage(message, ...choices) {
           notifications.push({ message, choices });
           if (choices.includes(chooseErrorAction)) return chooseErrorAction;
         },
-        async showWarningMessage(message, ...choices) { notifications.push({ message, choices }); },
+        async showWarningMessage(message, ...choices) {
+          notifications.push({ message, choices });
+          if (choices[0]?.modal) return confirmation;
+        },
         async showInformationMessage(message) { notifications.push({ message }); },
         createOutputChannel(...args) {
           const output = vscode.window.createOutputChannel(...args);
@@ -116,6 +128,13 @@ async function configuredHost(config, clipboard) {
     extension.activate(context);
     const fixture = {
       extension, notifications, logs, endpointPrompts,
+      async manage(values, indices, confirm) {
+        inputs.push(...values);
+        picks.push(...indices);
+        confirmation = confirm;
+        await fixture.run('manageEndpoints');
+        assert.equal(inputs.length + picks.length, 0);
+      },
       run: (name) => vscode.commands.executeCommand(id + '.rateLimitProxy.' + name),
     };
     windows.push(fixture);
@@ -245,6 +264,48 @@ async function configuredHost(config, clipboard) {
     assert.equal(await listening(port), true);
     await scoped.run('stop');
 
+    await owner.manage(['work', upstreamUrl, 'work-one', 'work-two', ''], [0, 0, 0], undefined);
+    const storedProfiles = () => [...shared.keys()].filter(k => k.startsWith('rateLimitProxy.profile.'));
+    assert.equal(storedProfiles().length, 0);
+    await owner.manage(['work', upstreamUrl, 'work-one', 'work-two', ''], [0, 0, 0], 'Save');
+    assert.equal(storedProfiles().length, 1);
+    await owner.run('start');
+    await owner.run('copyKey');
+    assert.equal(await clipboard.readText(), key, 'default key survives adding another route');
+    await other.manage([], [1, 2], 'Remove');
+    assert.equal(storedProfiles().length, 0);
+    // Other windows stage changes for restart; the active snapshot stays valid.
+    await owner.run('stop');
+    await set('upstreamUrl', '');
+    await owner.manage(['work', upstreamUrl, 'work-new', ''], [0, 0, 0], 'Save');
+    await owner.run('start');
+    await owner.run('copyEndpoint');
+    const namedUrl = await clipboard.readText();
+    assert.equal(namedUrl, endpoint.replace('/v1/', '/profiles/work/v1/'));
+    await owner.run('copyKey');
+    const namedKey = await clipboard.readText();
+    assert.notEqual(namedKey, key);
+    await other.run('start');
+    assert.match(other.notifications.at(-1).message, /in use/);
+    await owner.run('stop');
+    await owner.manage(['work-replaced', ''], [1, 0], 'Save');
+    await other.run('start');
+    await other.run('copyKey');
+    assert.equal(await clipboard.readText(), namedKey);
+    const namedResponse = await fetch(namedUrl, { method: 'POST', body: '{}', headers: { authorization: 'Bearer ' + namedKey } });
+    assert.equal(namedResponse.status, 200);
+    await namedResponse.text();
+    assert.equal(attempts.at(-1), 'Bearer work-replaced');
+    await other.run('stop');
+    const revision = storedProfiles()[0];
+    shared.set(revision, '{}');
+    await owner.run('start');
+    assert.equal(await listening(port), false);
+    assert.match(owner.notifications.at(-1).message, /Cannot load endpoint work/);
+    await owner.manage([], [1, 0], 'Remove');
+    assert.equal(storedProfiles().length, 0);
+    assert.doesNotMatch(JSON.stringify([owner.logs, other.logs]), /work-replaced|work-new|work-one/);
+
     await set('upstreamUrl', 17);
     const malformed = windowFixture('auditMalformed', 'Configure');
     await malformed.run('start');
@@ -283,7 +344,7 @@ exports.run = async function run() {
   assert.ok(extension);
   await extension.activate();
   const commands = await vscode.commands.getCommands(true);
-  for (const name of ['configure', 'openWaitBudget', 'start', 'stop', 'disableAutoStart', 'cancelPendingRetries', 'copyEndpoint', 'copyKey']) {
+  for (const name of ['configure', 'manageEndpoints', 'openWaitBudget', 'start', 'stop', 'disableAutoStart', 'cancelPendingRetries', 'copyEndpoint', 'copyKey']) {
     assert.ok(commands.includes('rateLimitProxy.' + name), name);
   }
 

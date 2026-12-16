@@ -563,16 +563,16 @@ test('standalone names the required upstream setting in startup errors without e
   }
 });
 
-test('standalone rejects malformed and out-of-range wait budgets before startup', () => {
+test('standalone rejects malformed and out-of-range timeouts before startup', () => {
   const cli = path.resolve(__dirname, '../out/cli.js');
   for (const name of ['RATE_LIMIT_PROXY_STREAM_IDLE_SECONDS', 'RATE_LIMIT_PROXY_WAIT_BUDGET_SECONDS']) {
     for (const value of ['', '0', '2147484', 'Infinity', '0x50', '8e1', '1.0000000000000001', '2147483.0000000001']) {
-    const result = spawnSync(process.execPath, [cli], {
-      env: { [name]: value },
-      encoding: 'utf8',
-    });
-    assert.equal(result.status, 1, value);
-    assert.match(result.stderr, new RegExp(`^${name}`), value);
+      const result = spawnSync(process.execPath, [cli], {
+        env: { [name]: value },
+        encoding: 'utf8',
+      });
+      assert.equal(result.status, 1, value);
+      assert.match(result.stderr, new RegExp(`^${name}`), value);
     }
   }
 });
@@ -686,4 +686,90 @@ test('completion marker handles byte boundaries, long lines, multiline data and 
     for (const byte of Buffer.from(text)) marker.push(Buffer.from([byte]));
     assert.equal(marker.seen, expected);
   }
+});
+
+async function poolFixture(t, handler, limits = {}) {
+  const { startListener } = require('../out/proxy');
+  const { passThrough } = require('../out/profiles');
+  const { config, proxy, attempts } = await setup(t, handler);
+  await proxy.stop();
+  const events = [];
+  const listener = await startListener({ port: 0 }, [
+    { ...config, id: 'alpha', keys: ['one', 'two'] },
+    { ...config, id: 'beta', keys: ['three'], auth: 'x-api-key', localKey: 'beta-local',
+      upstream: config.upstream.replace('/custom/', '/other/'), retry: passThrough },
+  ], { ca, limits: { ...shortLimits, ...limits }, onEvent: e => events.push(e) });
+  t.after(() => listener.stop());
+  const alpha = listener.endpoint;
+  const beta = alpha.replace('/alpha/', '/beta/');
+  return { listener, attempts, events, alpha, beta };
+}
+
+test('simultaneous profiles bind keys to exact routes and balance concurrent generations', async t => {
+  const { alpha, beta, attempts, events } = await poolFixture(t, (_req, res) => setTimeout(() => res.end('ok'), 50));
+  for (const [url, auth, status] of [
+    [alpha, 'beta-local', 401], [beta, localKey, 401], [alpha + '?url=test', localKey, 404],
+    [alpha.replace('/profiles/alpha', ''), localKey, 404],
+  ]) assert.equal((await begin(url, { auth }).result).status, status);
+  assert.equal(attempts.length, 0);
+  const results = await Promise.all([
+    begin(alpha).result, begin(alpha).result, begin(beta, { auth: 'beta-local' }).result,
+  ]);
+  assert.deepEqual(results.map(r => r.status), [200, 200, 200]);
+  const bearer = attempts.filter(a => a.url.includes('/custom/'));
+  assert.deepEqual(bearer.map(a => a.headers.authorization).sort(), ['Bearer one', 'Bearer two']);
+  const third = attempts.find(a => a.url.includes('/other/'));
+  assert.equal(third.headers['x-api-key'], 'three');
+  assert.equal(third.headers.authorization, undefined);
+  for (const a of attempts) {
+    assert.equal(a.headers[localKeyHeader], undefined);
+    assert.deepEqual(a.body, bytes);
+  }
+  assert.equal((await begin(alpha).result).status, 200);
+  assert.equal(attempts[3].headers.authorization, 'Bearer one');
+  assert.doesNotMatch(JSON.stringify(events), /Bearer|version=|beta-local|test-local/);
+});
+
+test('a pinned replay waits for its key while new work uses a free slot', async t => {
+  const { alpha, events, attempts } = await poolFixture(t, (_req, res, count) => {
+    if (count === 1) return throttled(res, transient, { 'retry-after': '0' });
+    res.end('ok');
+  });
+  const first = begin(alpha);
+  await until(() => events.some(e => e.kind === 'cooldown'));
+  for (let i = 0; i < 2; i++) assert.equal((await begin(alpha).result).status, 200);
+  assert.equal((await first.result).status, 200);
+  assert.deepEqual(attempts.map(a => a.headers.authorization), ['Bearer one', 'Bearer two', 'Bearer two', 'Bearer one']);
+  assert.deepEqual(attempts[0].body, attempts[3].body);
+});
+
+test('all cooled keys honor the earliest delay, other routes retain their own policy', async t => {
+  const { alpha, beta, events, attempts } = await poolFixture(t, (_req, res, count) =>
+    throttled(res, transient, { 'retry-after': count === 2 ? '10' : '20' }));
+  for (let i = 0; i < 2; i++) assert.equal((await begin(alpha).result).status, 429);
+  const held = await begin(alpha).result;
+  assert.equal(held.status, 429);
+  assert.equal(held.headers['retry-after'], '10');
+  assert.equal(attempts.length, 2);
+  for (let i = 0; i < 2; i++) assert.equal((await begin(beta, { auth: 'beta-local' }).result).status, 429);
+  assert.equal(attempts.length, 4);
+  assert.equal(events.filter(e => e.kind === 'cooldown').length, 2);
+});
+
+test('profile-specific cancellation, independent capacity and shared shutdown', async t => {
+  const { alpha, beta, listener, events } = await poolFixture(t, (_req, res, count) => {
+    if (count === 1) return throttled(res, transient, { 'retry-after': '1' });
+    res.write('active');
+  }, { requests: 1, bodyIdleMs: 5000 });
+  const held = begin(alpha);
+  await until(() => events.some(e => e.kind === 'cooldown'));
+  assert.equal(listener.cancelPendingRetries('beta'), 0);
+  assert.equal((await begin(alpha).result).status, 503);
+  const other = begin(beta, { auth: 'beta-local' });
+  const aborted = assert.rejects(other.result);
+  await until(() => events.some(e => e.profile === 'beta' && e.status === 200));
+  assert.equal(listener.cancelPendingRetries('alpha'), 1);
+  assert.equal((await held.result).status, 429);
+  await listener.stop();
+  await aborted;
 });

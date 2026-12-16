@@ -31,6 +31,11 @@
   "contributes": {
     "commands": [
       {
+        "command": "rateLimitProxy.manageEndpoints",
+        "title": "Manage Endpoints",
+        "category": "AI Rate Limit Proxy"
+      },
+      {
         "command": "rateLimitProxy.configure",
         "title": "Configure",
         "category": "AI Rate Limit Proxy"
