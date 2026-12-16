@@ -99,7 +99,7 @@ const authChoices = [
   { label: 'x-api-key', value: 'x-api-key' },
 ] as const;
 
-async function configure(context: vscode.ExtensionContext): Promise<void> {
+async function configure(context: vscode.ExtensionContext, store: ProfileStore): Promise<void> {
   const current = userSetting<unknown>('upstreamUrl');
   const entered = await vscode.window.showInputBox({
     title: 'AI Rate Limit Proxy · Upstream HTTPS URL',
@@ -142,9 +142,15 @@ async function configure(context: vscode.ExtensionContext): Promise<void> {
   if (key === undefined) return;
   const value = key || (reuse ? credential.key : '');
   upstreamHeader(auth.value, value);
-  await configuration().update('upstreamAuth', auth.value, vscode.ConfigurationTarget.Global);
-  await configuration().update('upstreamUrl', endpoint, vscode.ConfigurationTarget.Global);
-  await context.secrets.store(storedUpstreamKey, JSON.stringify({ upstream: endpoint, key: value }));
+  await store.withSnapshot(async profiles => {
+    const conflict = profiles.find(profile => profile.upstream === endpoint && profile.keys.includes(value));
+    if (conflict) {
+      throw new SetupError(`This URL and provider key already belong to ${conflict.id}. Use a different key or change that endpoint in Manage Endpoints. No changes saved.`);
+    }
+    await configuration().update('upstreamAuth', auth.value, vscode.ConfigurationTarget.Global);
+    await configuration().update('upstreamUrl', endpoint, vscode.ConfigurationTarget.Global);
+    await context.secrets.store(storedUpstreamKey, JSON.stringify({ upstream: endpoint, key: value }));
+  });
   void vscode.window.showInformationMessage(
     'AI Rate Limit Proxy saved. Review the provider’s retry rules, then start or restart the proxy.',
     'Open Retry Settings',
@@ -288,8 +294,7 @@ async function manageEndpoints(context: vscode.ExtensionContext, store: ProfileS
     modal: true, detail: detail + ' Other windows keep serving their current configuration until stopped. Stop and start in the owning window.',
   }, verb);
   if (confirmed !== verb) return;
-  const legacy = next ? await defaultEndpoint(context, newKey()) : undefined;
-  const cleaned = await store.commit(id, revision, next, legacy);
+  const cleaned = await store.commit(id, revision, next, () => defaultEndpoint(context, newKey()));
   const message = `${id} ${next ? 'saved' : 'removed'}. Stop any running proxy in its owning window, then Start to apply.`;
   if (cleaned) void vscode.window.showInformationMessage(message);
   else void vscode.window.showWarningMessage(message + ' Old stored credentials could not be deleted. Revoke retired keys with the provider.');
@@ -472,7 +477,7 @@ export function activate(context: vscode.ExtensionContext): void {
   });
   register('configure', async () => {
     if (!usableDesktop()) throw new SetupError('Use a trusted local desktop VS Code workspace.');
-    await configure(context);
+    await configure(context, store);
   });
   register('start', async () => {
     const alreadyRunning = !!running;

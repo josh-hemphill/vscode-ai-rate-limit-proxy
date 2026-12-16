@@ -101,14 +101,19 @@ export class ProfileStore {
     }
   }
 
-  async snapshot(): Promise<Profile[]> {
+  snapshot(): Promise<Profile[]> {
+    return this.withSnapshot(async profiles => profiles);
+  }
+
+  async withSnapshot<T>(task: (profiles: Profile[]) => Promise<T>): Promise<T> {
     return this.locked(async () => {
       const entries = await this.list();
-      return Promise.all([...entries].map(([id, revision]) => this.read(id, revision)));
+      const profiles = await Promise.all([...entries].map(([id, revision]) => this.read(id, revision)));
+      return task(profiles);
     });
   }
 
-  async commit(id: string, expected: string | undefined, next?: Profile, legacy?: Endpoint): Promise<boolean> {
+  async commit(id: string, expected: string | undefined, next?: Profile, readDefault?: () => Promise<Endpoint | undefined>): Promise<boolean> {
     return this.locked(async () => {
       const entries = await this.list();
       if (!validId(id) || entries.get(id) !== expected || (!next && !expected)) {
@@ -119,6 +124,7 @@ export class ProfileStore {
         checkProfile(next, id);
         entries.delete(id);
         if (entries.size >= 8) throw new ProfileError('Remove an endpoint first. Up to eight named endpoints are supported.');
+        const legacy = await readDefault?.();
         const others = await Promise.all([...entries].map(([name, rev]) => this.read(name, rev)));
         try {
           validateEndpoints([...(legacy ? [legacy] : []), ...others, next]);
@@ -140,7 +146,13 @@ export class ProfileStore {
         await rename(temp, this.file);
       } catch {
         await unlink(temp).catch(() => {});
-        if (next) await Promise.resolve(this.secrets.delete(keyFor(revision))).catch(() => {});
+        if (next) {
+          try {
+            await this.secrets.delete(keyFor(revision));
+          } catch {
+            throw new ProfileError('Endpoint changes were not published and unused credentials could not be deleted. Check storage permissions and revoke unused provider keys.');
+          }
+        }
         throw new ProfileError('Cannot publish endpoint changes. Check storage permissions and retry.');
       }
       if (expected) {

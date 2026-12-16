@@ -142,3 +142,27 @@ test('snapshot cannot observe a half-written profile, stale editor cannot overwr
   assert.deepEqual(await first.snapshot(), [replacement]);
   await assert.rejects(second.commit('another', undefined, { ...profile, id: 'another' }), /distinct keys/);
 });
+
+test('a failed publication and failed rollback reports unused credentials without exposing keys', async t => {
+  const dir = await directory(t);
+  const cache = new Map();
+  const store = new ProfileStore(dir, storage(cache));
+  await store.commit(profile.id, undefined, profile);
+  const revision = (await store.list()).get(profile.id);
+  const fault = new ProfileStore(dir, {
+    ...storage(cache),
+    async store(k, v) {
+      cache.set(k, v);
+      // Block the new revision's temporary index without touching the published file.
+      await mkdir(join(dir, 'profiles.json.' + k.split('.').at(-1)));
+    },
+    async delete() { throw new Error('private failure'); },
+  });
+  await assert.rejects(fault.commit(profile.id, revision, { ...profile, keys: ['sensitive-key'] }), error => {
+    assert.match(error.message, /not published.*unused credentials could not be deleted/);
+    assert.doesNotMatch(error.message, /private failure|sensitive-key/);
+    return true;
+  });
+  assert.equal(cache.size, 2);
+  assert.deepEqual(await store.snapshot(), [profile]);
+});

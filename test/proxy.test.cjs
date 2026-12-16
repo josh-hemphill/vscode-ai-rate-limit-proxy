@@ -773,3 +773,37 @@ test('profile-specific cancellation, independent capacity and shared shutdown', 
   await listener.stop();
   await aborted;
 });
+
+test('concurrent routes reach independent HTTPS origins with only their assigned credentials', async t => {
+  const { startListener } = require('../out/proxy');
+  const first = await setup(t, (_req, res) => res.end('primary'));
+  const second = await setup(t, (_req, res) => res.end('secondary'));
+  await Promise.all([first.proxy.stop(), second.proxy.stop()]);
+  assert.notEqual(new URL(first.config.upstream).origin, new URL(second.config.upstream).origin);
+  const listener = await startListener({ port: 0 }, [
+    { ...first.config, keys: ['primary-token'] },
+    { ...second.config, id: 'secondary', keys: ['secondary-token'], localKey: 'local-two',
+      auth: 'api-key', upstream: second.config.upstream.replace('/custom/', '/secondary/') },
+  ], { ca });
+  t.after(() => listener.stop());
+  const named = listener.endpoint.replace(route, '/profiles/secondary' + route);
+  const results = await Promise.all([
+    begin(listener.endpoint).result, begin(named, { auth: 'local-two' }).result,
+    begin(named).result, begin(listener.endpoint, { auth: 'local-two' }).result,
+  ]);
+  assert.deepEqual(results.map(r => r.status), [200, 200, 401, 401]);
+  assert.deepEqual(results.slice(0, 2).map(r => r.body.toString()), ['primary', 'secondary']);
+  assert.equal(first.attempts.length, 1);
+  assert.equal(second.attempts.length, 1);
+  const [a, b] = [first.attempts[0], second.attempts[0]];
+  assert.equal(a.url, '/custom/chat/completions?version=fixture');
+  assert.equal(b.url, '/secondary/chat/completions?version=fixture');
+  assert.equal(a.headers.authorization, 'Bearer primary-token');
+  assert.equal(a.headers['api-key'], undefined);
+  assert.equal(b.headers['api-key'], 'secondary-token');
+  assert.equal(b.headers.authorization, undefined);
+  for (const attempt of [a, b]) {
+    assert.deepEqual(attempt.body, bytes);
+    assert.equal(attempt.headers[localKeyHeader], undefined);
+  }
+});

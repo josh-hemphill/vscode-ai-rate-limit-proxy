@@ -128,6 +128,11 @@ async function configuredHost(config, clipboard) {
     extension.activate(context);
     const fixture = {
       extension, notifications, logs, endpointPrompts,
+      async configure(values, index) {
+        inputs.push(...values);
+        picks.push(index);
+        await fixture.run('configure');
+      },
       async manage(values, indices, confirm) {
         inputs.push(...values);
         picks.push(...indices);
@@ -278,6 +283,13 @@ async function configuredHost(config, clipboard) {
     await owner.run('stop');
     await set('upstreamUrl', '');
     await owner.manage(['work', upstreamUrl, 'work-new', ''], [0, 0, 0], 'Save');
+    const previousCredential = shared.get('rateLimitProxy.upstreamCredential');
+    await owner.configure([upstreamUrl, 'work-new'], 1);
+    assert.match(owner.notifications.at(-1).message, /already belong to work.*No changes saved/);
+    const unchanged = vscode.workspace.getConfiguration('rateLimitProxy');
+    assert.equal(unchanged.get('upstreamUrl'), '');
+    assert.equal(unchanged.get('upstreamAuth'), 'bearer');
+    assert.equal(shared.get('rateLimitProxy.upstreamCredential'), previousCredential);
     await owner.run('start');
     await owner.run('copyEndpoint');
     const namedUrl = await clipboard.readText();
