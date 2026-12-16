@@ -883,6 +883,36 @@ test('verified alternate-key replay preserves bytes, idempotency and affinity af
   assert.equal(events.filter(e => e.kind === 'failover' && e.previousSlot === 1 && e.slot === 2).length, 1);
 });
 
+test('same-key retry and remapped turns wait for each other without undoing the newer assignment', async t => {
+  let releaseTurn, releaseRetry;
+  const { alpha, attempts, events } = await poolFixture(t, (_req, res, count) => {
+    if (count === 1) return throttled(res, transient, { 'retry-after': '0' });
+    if (count === 2) releaseTurn = () => res.end('turn');
+    else if (count === 3) releaseRetry = () => res.end('retry');
+    else res.end('later');
+  }, { budgetMs: 4000 });
+  const original = begin(alpha, { body: chat('same') });
+  await until(() => events.some(e => e.kind === 'cooldown'));
+  const remapped = begin(alpha, { body: chat('same', true) });
+  await until(() => releaseTurn);
+  await sleep(320); // Key 1 is ready again, but key 2 still holds the chat.
+  const beforeRelease = attempts.length;
+  releaseTurn();
+  await until(() => releaseRetry);
+  const later = begin(alpha, { body: chat('same', true) });
+  await until(() => events.filter(e => e.kind === 'accepted').length === 3);
+  // An unrelated request can still use key 2 while the replay holds this chat.
+  await begin(alpha, { body: chat('unrelated') }).result;
+  const duringRetry = attempts.length;
+  releaseRetry();
+  for (const request of [original, remapped, later]) assert.equal((await request.result).status, 200);
+  assert.equal(beforeRelease, 2);
+  assert.equal(duringRetry, 4);
+  assert.deepEqual(attempts[2].body, attempts[0].body);
+  assert.deepEqual(attempts[3].body, chat('unrelated'));
+  assert.deepEqual(slots(attempts), ['Bearer one', 'Bearer two', 'Bearer one', 'Bearer two', 'Bearer two']);
+});
+
 test('legacy authorization, round robin and short budgets never replay across keys', async t => {
   for (const routing of [{}, { strategy: 'roundRobin', allowKeyFailover: true }, { allowKeyFailover: true }]) {
     const limits = !routing.strategy && routing.allowKeyFailover ? { budgetMs: 1000, responseReserveMs: 1200 } : {};

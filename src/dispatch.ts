@@ -26,7 +26,7 @@ export class DispatchQueue {
   private readonly slots: { held: boolean; until: number }[];
   // Keep active assignments separate: eviction must never split simultaneous
   // turns of one conversation across two healthy slots.
-  private readonly active = new Map<string, number>();
+  private readonly active = new Set<string>();
   private readonly recent = new Map<string, { index: number; expires: number }>();
   private cursor = 0;
   private timer: NodeJS.Timeout | undefined;
@@ -76,7 +76,7 @@ export class DispatchQueue {
     let wake = Infinity;
     for (const waiter of [...this.waiting]) {
       const { affinity, pinned, latest } = waiter;
-      const bound = affinity === undefined ? undefined : this.active.get(affinity) ?? this.recent.get(affinity)?.index;
+      const bound = affinity === undefined ? undefined : this.recent.get(affinity)?.index;
       // A held slot is still healthy. Lose affinity only for a published cooldown.
       const preferred = pinned ?? (bound !== undefined && this.slots[bound].until <= now ? bound : undefined);
       const order = preferred === undefined
@@ -85,6 +85,12 @@ export class DispatchQueue {
       if (now >= latest || cooldown >= latest) {
         this.remove(waiter);
         waiter.reject(new DispatchUnavailable(cooldown > now ? cooldown : undefined));
+        continue;
+      }
+      // A pinned retry and a newer turn can require different keys. Serialize
+      // both directions through headers without blocking unrelated chats.
+      if (affinity !== undefined && this.active.has(affinity)) {
+        wake = Math.min(wake, latest);
         continue;
       }
       const index = order.find(i => !this.slots[i].held && this.slots[i].until <= now);
@@ -100,12 +106,14 @@ export class DispatchQueue {
       slot.held = true;
       if (affinity !== undefined) {
         this.recent.delete(affinity);
-        this.active.set(affinity, index);
+        this.active.add(affinity);
       }
       if (preferred === undefined) this.cursor = (index + 1) % this.slots.length;
       waiter.resolve({ index, release: (until = 0) => {
         if (affinity !== undefined && this.active.delete(affinity)) {
-          this.recent.set(affinity, { index, expires: this.now() + this.ttlMs });
+          // A same-key retry must preserve a newer assignment from another turn.
+          const assigned = pinned === undefined ? index : bound ?? index;
+          this.recent.set(affinity, { index: assigned, expires: this.now() + this.ttlMs });
         }
         slot.held = false;
         slot.until = until;

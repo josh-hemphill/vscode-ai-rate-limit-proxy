@@ -512,8 +512,7 @@ export async function startListener(
         try {
           const waitSignal = pendingRetry ? AbortSignal.any([lifetime, pendingRetry.signal]) : lifetime;
           const latest = deadline - (attempt ? limits.responseReserveMs : 0);
-          // A legacy same-key retry must not overwrite a newer binding.
-          ({ index, release } = await dispatch.enter(latest, waitSignal, pinned, pinned === undefined ? affinity : undefined));
+          ({ index, release } = await dispatch.enter(latest, waitSignal, pinned, affinity));
         } catch (error) {
           lifetime.throwIfAborted();
           if (pendingRetry?.signal.aborted && retained) {

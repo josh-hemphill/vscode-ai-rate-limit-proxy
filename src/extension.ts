@@ -288,6 +288,7 @@ async function manageEndpoints(context: vscode.ExtensionContext, store: ProfileS
   let id = item.id;
   const revision = entries.get(id);
   let next: Profile | undefined;
+  let permissionNotice = '';
   if (!revision) {
     next = await addProfile(entries);
     if (!next) return;
@@ -331,9 +332,12 @@ async function manageEndpoints(context: vscode.ExtensionContext, store: ProfileS
       if (!policy) return;
       next = { ...current, ...policy };
     } else if (action !== 'Remove Endpoint') return;
+    if (current?.allowKeyFailover && next && !next.allowKeyFailover) {
+      permissionNotice = ' Saving clears permission to retry on another key.';
+    }
   }
   const verb = next ? 'Save' : 'Remove';
-  const detail = next ? `${next.upstream} · ${next.auth} · ${next.keys.length} key(s). ${routingSummary(next)}`
+  const detail = next ? `${next.upstream} · ${next.auth} · ${next.keys.length} key(s). ${routingSummary(next)}${permissionNotice}`
     : 'Recreating this endpoint will generate a different local key.';
   const confirmed = await vscode.window.showWarningMessage(`${verb} endpoint ${id}?`, {
     modal: true, detail: detail + ' Other windows keep serving their current configuration until stopped. Stop and start in the owning window.',

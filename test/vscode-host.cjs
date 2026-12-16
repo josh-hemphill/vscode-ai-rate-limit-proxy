@@ -288,6 +288,7 @@ async function configuredHost(config, clipboard) {
     assert.equal(readProfile().allowKeyFailover, true);
     await owner.manage(['work-three', 'work-four', ''], [1, 0], 'Save');
     assert.equal(readProfile().allowKeyFailover, false);
+    assert.match(owner.notifications.at(-2).choices[0].detail, /clears permission to retry on another key/);
     assert.equal(readProfile().localKey, originalProfile.localKey);
     const legacy = readProfile();
     delete legacy.strategy;
