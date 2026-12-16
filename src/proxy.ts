@@ -5,6 +5,7 @@ import type { IncomingHttpHeaders, IncomingMessage, OutgoingHttpHeaders, ServerR
 import { Agent, request as httpsRequest } from 'node:https';
 import type { Socket } from 'node:net';
 import { finished } from 'node:stream/promises';
+import { conversationHint } from './affinity';
 import { CompletionMarker } from './completion';
 import { DispatchQueue, DispatchUnavailable } from './dispatch';
 import { cooldownDeadline, retryDelay } from './retry';
@@ -37,7 +38,8 @@ type Completion = 'http' | 'done' | 'missing-marker';
 
 export type ProxyEvent = { readonly requestId: number; readonly profile?: string; readonly slot?: number } & EventDetail;
 type EventDetail = (
-  | { readonly kind: 'accepted' }
+  | { readonly kind: 'accepted' | 'no-affinity' }
+  | { readonly kind: 'failover'; readonly previousSlot: number }
   | { readonly kind: 'complete'; readonly completion: Completion }
   | { readonly kind: 'stream-error'; readonly reason: StreamFailure }
   | { readonly kind: 'cooldown'; readonly waitMs: number }
@@ -45,7 +47,11 @@ type EventDetail = (
   | { readonly kind: 'response'; readonly status: number; readonly source: 'upstream' }
   | { readonly kind: 'response'; readonly status: number; readonly source: 'local'; readonly detail: string });
 
+export type Strategy = 'sticky' | 'roundRobin';
+
 export interface Endpoint {
+  readonly strategy?: Strategy;
+  readonly allowKeyFailover?: boolean;
   readonly id?: string;
   readonly upstream: string;
   readonly auth: 'bearer' | 'api-key' | 'x-api-key';
@@ -354,6 +360,12 @@ export function validateEndpoints(endpoints: readonly Endpoint[]): void {
   if (!endpoints.length || endpoints.filter(e => e.id !== undefined).length > 8) throw new Error('Invalid endpoint count.');
   for (const endpoint of endpoints) {
     const { id, keys, localKey, auth } = endpoint;
+    if (endpoint.strategy !== undefined && endpoint.strategy !== 'sticky' && endpoint.strategy !== 'roundRobin') {
+      throw new Error('Invalid endpoint balancing strategy.');
+    }
+    if (endpoint.allowKeyFailover !== undefined && typeof endpoint.allowKeyFailover !== 'boolean') {
+      throw new Error('Invalid key failover permission.');
+    }
     const path = pathFor(id);
     if ((id !== undefined && !validId(id)) || paths.has(path)) throw new Error('Invalid or duplicate route.');
     paths.add(path);
@@ -385,6 +397,8 @@ export async function startListener(
   let active = 0;
   const routes = new Map(endpoints.map(endpoint => [pathFor(endpoint.id), {
     id: endpoint.id,
+    sticky: endpoint.keys.length > 1 && endpoint.strategy !== 'roundRobin',
+    allowKeyFailover: endpoint.allowKeyFailover === true,
     url: validateUpstream(endpoint.upstream),
     key: Buffer.from(endpoint.localKey),
     retry: endpoint.retry,
@@ -396,8 +410,16 @@ export async function startListener(
     active: 0,
     pendingRetries: new Set<AbortController>(),
   }]));
+  const sweep = setInterval(() => {
+    for (const target of routes.values()) target.dispatch.prune();
+  }, 60_000);
+  sweep.unref();
   const destroyAgents = () => {
-    for (const target of routes.values()) for (const lane of target.lanes) lane.agent.destroy();
+    clearInterval(sweep);
+    for (const target of routes.values()) {
+      target.dispatch.clearAffinity();
+      for (const lane of target.lanes) lane.agent.destroy();
+    }
   };
   let sequence = 0;
 
@@ -415,7 +437,7 @@ export async function startListener(
     const target = routes.get(request.url ?? '');
     let index: number | undefined;
     const event = (message: EventDetail) => options.onEvent?.({
-      requestId, profile: target?.id, slot: index === undefined ? undefined : index + 1, ...message,
+      requestId, profile: target ? target.id : 'unknown', slot: index === undefined ? undefined : index + 1, ...message,
     });
     const closeEarly = { connection: 'close' };
     const rejectLocal = (failure: ProxyFailure, headers: OutgoingHttpHeaders = closeEarly) => {
@@ -479,13 +501,18 @@ export async function startListener(
       } finally {
         uploadTimer.clear();
       }
+      const affinity = target.sticky ? conversationHint(request.headers, body) : undefined;
+      if (target.sticky && !affinity) event({ kind: 'no-affinity' });
       let retained: Buffered429 | undefined;
       for (let attempt = 0; attempt < 2; attempt++) {
+        const previous = index;
+        const pinned = target.sticky && target.allowKeyFailover ? undefined : previous;
         let release: (until: number) => void;
         let cooldown = 0;
         try {
           const waitSignal = pendingRetry ? AbortSignal.any([lifetime, pendingRetry.signal]) : lifetime;
-          ({ index, release } = await dispatch.enter(deadline - (attempt ? limits.responseReserveMs : 0), waitSignal, index));
+          const latest = deadline - (attempt ? limits.responseReserveMs : 0);
+          ({ index, release } = await dispatch.enter(latest, waitSignal, pinned, affinity));
         } catch (error) {
           lifetime.throwIfAborted();
           if (pendingRetry?.signal.aborted && retained) {
@@ -514,6 +541,7 @@ export async function startListener(
           if (pendingRetry) {
             pendingRetries.delete(pendingRetry);
             if (pendingRetry.signal.aborted || now() >= deadline - limits.responseReserveMs) terminal = retained;
+            else if (previous !== undefined && index !== previous) event({ kind: 'failover', previousSlot: previous + 1 });
             else event({ kind: 'replay' });
           }
           if (!terminal) {

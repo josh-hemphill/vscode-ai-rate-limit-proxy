@@ -4,7 +4,7 @@ import { defaultStreamIdleSeconds, validateStreamIdleSeconds, defaultWaitBudgetS
 import { describeProxyEvent } from './logging';
 import { ProfileError, ProfileStore, passThrough } from './profiles';
 import type { Profile } from './profiles';
-import type { Endpoint, ProxyConfig, ProxyEvent, RunningProxy } from './proxy';
+import type { Strategy, Endpoint, ProxyConfig, ProxyEvent, RunningProxy } from './proxy';
 
 const namespace = 'rateLimitProxy';
 const storedUpstreamKey = 'rateLimitProxy.upstreamCredential';
@@ -177,18 +177,54 @@ async function defaultEndpoint(context: vscode.ExtensionContext, localKey: strin
   return { upstream, auth, localKey, keys: [credential.key], retry: readRetryPolicy() };
 }
 
-async function choosePolicy(): Promise<Endpoint['retry'] | undefined> {
+const strategies = [
+  { label: 'Sticky conversations', value: 'sticky', description: 'Default · Keep each chat on one available key' },
+  { label: 'Round robin', value: 'roundRobin', description: 'Rotate requests across available keys' },
+] as const;
+
+async function chooseStrategy(current: Strategy = 'sticky'): Promise<Strategy | undefined> {
+  const options = [...strategies].sort((a, b) => Number(b.value === current) - Number(a.value === current));
+  const choice = await vscode.window.showQuickPick(options, {
+    title: 'Balancing Strategy · Both skip keys in cooldown', ignoreFocusOut: true,
+    placeHolder: 'Sticky uses a local conversation hint when available.',
+  });
+  return choice?.value;
+}
+
+function hasRetry(policy: Endpoint['retry']): boolean {
+  return !!(policy.transientCodes.length || policy.trustHeaderOnly429 || policy.trustJsonSeconds429);
+}
+
+function routingSummary(endpoint: Endpoint): string {
+  const multi = endpoint.keys.length > 1;
+  const sticky = endpoint.strategy !== 'roundRobin';
+  const strategy = multi ? (sticky ? 'Sticky conversations' : 'Round robin') : 'Single key';
+  if (!hasRetry(endpoint.retry)) return strategy + ' · 429s pass through. No cooldown or replay.';
+  if (!multi || !sticky) return strategy + ' · Same-key retry only.';
+  return strategy + (endpoint.allowKeyFailover
+    ? ' · Verified 429s can retry once on another key.'
+    : ' · Same-key retry only. Use Change Retry Policy to authorize key failover.');
+}
+
+async function choosePolicy(canFailOver: boolean): Promise<Pick<Endpoint, 'retry' | 'allowKeyFailover'> | undefined> {
   const choice = await vscode.window.showQuickPick(['Pass through 429s', 'Review and copy current retry settings'], {
     title: 'Retry and cooldown policy for this endpoint', ignoreFocusOut: true,
   });
   if (!choice) return;
-  if (choice === 'Pass through 429s') return passThrough;
-  const policy = readRetryPolicy();
+  if (choice === 'Pass through 429s') return { retry: passThrough, allowKeyFailover: false };
+  const retry = readRetryPolicy();
+  if (!hasRetry(retry)) throw new SetupError('Set a transient code or trusted delay in User Settings before copying retry rules.');
+  const failover = 'Copy & Allow Failover';
+  const actions = canFailOver ? ['Same Key Only', failover] : ['Copy Rules'];
+  const guidance = canFailOver
+    ? 'Allow failover only if the provider documents these signals as key-specific and permits retrying with another interchangeable key. Otherwise choose Same Key Only.'
+    : 'Retries stay on the original key.';
   const action = await vscode.window.showWarningMessage(
     'Copy these rules only if this provider guarantees rejection before generation.',
-    { modal: true, detail: JSON.stringify(policy, null, 2) }, 'Copy Rules',
+    { modal: true, detail: guidance + '\n\n' + JSON.stringify(retry, null, 2) }, ...actions,
   );
-  return action === 'Copy Rules' ? policy : undefined;
+  if (action && actions.includes(action)) return { retry, allowKeyFailover: action === failover };
+  return;
 }
 
 async function enterKeys(id: string): Promise<string[] | undefined> {
@@ -196,8 +232,8 @@ async function enterKeys(id: string): Promise<string[] | undefined> {
   while (keys.length < 8) {
     const value = await vscode.window.showInputBox({
       title: `${id} · Provider key ${keys.length + 1} of up to 8`,
-      prompt: keys.length ? 'Press Enter with an empty field to finish. Additional keys enable round robin. Use interchangeable keys only.'
-        : 'Enter a provider key. You can add more for round robin on the next step.',
+      prompt: keys.length ? 'Press Enter with an empty field to finish. Use interchangeable keys with independent limits.'
+        : 'Enter a provider key. You can add more keys for balancing on the next step.',
       password: true, ignoreFocusOut: true,
       validateInput: text => {
         if (!text && keys.length) return;
@@ -233,9 +269,11 @@ async function addProfile(entries: Map<string, string>): Promise<Profile | undef
   if (!auth) return;
   const keys = await enterKeys(id);
   if (!keys) return;
-  const retry = await choosePolicy();
-  if (!retry) return;
-  return { id, upstream: parseUrl(url).href, auth: auth.value, localKey: newKey(), keys, retry };
+  const strategy = keys.length > 1 ? await chooseStrategy() : 'sticky';
+  if (!strategy) return;
+  const policy = await choosePolicy(keys.length > 1 && strategy === 'sticky');
+  if (!policy) return;
+  return { id, upstream: parseUrl(url).href, auth: auth.value, localKey: newKey(), keys, strategy, ...policy };
 }
 
 async function manageEndpoints(context: vscode.ExtensionContext, store: ProfileStore, running: boolean): Promise<void> {
@@ -250,6 +288,7 @@ async function manageEndpoints(context: vscode.ExtensionContext, store: ProfileS
   let id = item.id;
   const revision = entries.get(id);
   let next: Profile | undefined;
+  let permissionNotice = '';
   if (!revision) {
     next = await addProfile(entries);
     if (!next) return;
@@ -262,7 +301,8 @@ async function manageEndpoints(context: vscode.ExtensionContext, store: ProfileS
       if (!(error instanceof ProfileError)) throw error;
     }
     const actions = current ? ['Replace Provider Keys', 'Change Retry Policy', 'Remove Endpoint', 'View Details'] : ['Remove Endpoint'];
-    const info = current ? `${current.upstream} · ${current.auth} · ${current.keys.length} key(s) · ${JSON.stringify(current.retry)}`
+    if (current && current.keys.length > 1) actions.push('Change Balancing Strategy');
+    const info = current ? `${current.upstream} · ${current.auth} · ${current.keys.length} key(s)\n${routingSummary(current)}\n${JSON.stringify(current.retry, null, 2)}`
       : 'Cannot read credentials. Reload the window before considering removal.';
     if (running) {
       void vscode.window.showInformationMessage(`${id} · Stop before editing`, { modal: true, detail: info });
@@ -280,15 +320,24 @@ async function manageEndpoints(context: vscode.ExtensionContext, store: ProfileS
     if (action === 'Replace Provider Keys' && current) {
       const keys = await enterKeys(id);
       if (!keys) return;
-      next = { ...current, keys };
+      const strategy = current.keys.length === 1 && keys.length > 1 ? await chooseStrategy(current.strategy) : current.strategy ?? 'sticky';
+      if (!strategy) return;
+      next = { ...current, keys, strategy, allowKeyFailover: false };
+    } else if (action === 'Change Balancing Strategy' && current) {
+      const strategy = await chooseStrategy(current.strategy);
+      if (!strategy) return;
+      next = { ...current, strategy, allowKeyFailover: strategy === 'sticky' && current.allowKeyFailover === true };
     } else if (action === 'Change Retry Policy' && current) {
-      const retry = await choosePolicy();
-      if (!retry) return;
-      next = { ...current, retry };
+      const policy = await choosePolicy(current.keys.length > 1 && current.strategy !== 'roundRobin');
+      if (!policy) return;
+      next = { ...current, ...policy };
     } else if (action !== 'Remove Endpoint') return;
+    if (current?.allowKeyFailover && next && !next.allowKeyFailover) {
+      permissionNotice = ' Saving clears permission to retry on another key.';
+    }
   }
   const verb = next ? 'Save' : 'Remove';
-  const detail = next ? `${next.upstream} · ${next.auth} · ${next.keys.length} key(s). ${next.keys.length > 1 ? 'Requests rotate across keys.' : ''}`
+  const detail = next ? `${next.upstream} · ${next.auth} · ${next.keys.length} key(s). ${routingSummary(next)}${permissionNotice}`
     : 'Recreating this endpoint will generate a different local key.';
   const confirmed = await vscode.window.showWarningMessage(`${verb} endpoint ${id}?`, {
     modal: true, detail: detail + ' Other windows keep serving their current configuration until stopped. Stop and start in the owning window.',
@@ -415,9 +464,12 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }
     running = { proxy, endpoints, port };
-    for (const { id, retry, keys } of endpoints) {
+    for (const endpoint of endpoints) {
+      const { id, retry, keys } = endpoint;
       output.info(`Listening on ${localUrl(port, id)} with ${keys.length} provider key(s).`);
-      if (!retry.transientCodes.length && !retry.trustHeaderOnly429 && !retry.trustJsonSeconds429) {
+      if (keys.length > 1) {
+        output.info(`[${id}] ${routingSummary(endpoint)}`);
+      } else if (!hasRetry(retry)) {
         output.info(`[${id ?? 'default'}] No provider retry rule configured. Upstream 429 responses are passed through.`);
       }
     }
