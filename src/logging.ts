@@ -1,7 +1,16 @@
 import type { ProxyEvent } from './proxy';
 
 export function describeProxyEvent(event: ProxyEvent): string {
+  return `#${event.requestId} ${detail(event)}`;
+}
+
+function detail(event: ProxyEvent): string {
   switch (event.kind) {
+    case 'accepted':
+      return 'Accepted request.';
+    case 'complete':
+      if (event.completion === 'missing-marker') return 'SSE ended without [DONE]. Some providers omit this marker. Check for a follow-up request.';
+      return event.completion === 'done' ? 'SSE completed with [DONE].' : 'HTTP response complete.';
     case 'cooldown':
       return Number.isFinite(event.waitMs)
         ? `Upstream 429. Cooldown ${Math.ceil(event.waitMs / 1000)}s.`
@@ -11,7 +20,9 @@ export function describeProxyEvent(event: ProxyEvent): string {
     case 'cancelled':
       return 'Client cancelled the request.';
     case 'stream-error':
-      return 'Proxy response stream ended before completion.';
+      if (event.reason === 'idle') return 'Upstream response stopped sending data. For successful SSE, review Stream Idle Seconds.';
+      if (event.reason === 'write') return 'Client stopped reading the response.';
+      return 'Response interrupted before completion. Check the provider connection.';
     case 'response':
       if (event.source === 'local') return `Proxy HTTP ${event.status}. ${event.detail}`;
       if (event.status === 401 || event.status === 403) {

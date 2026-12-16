@@ -22,6 +22,13 @@ async function configuredHost(config, clipboard) {
   const upstream = createServer(credentials, (request, response) => {
     request.resume();
     attempts.push(request.headers.authorization);
+    if (attempts.length >= 4) {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write('data: private-text\n\n');
+      if (attempts.length === 6) setTimeout(() => response.destroy(), 40);
+      else response.end();
+      return;
+    }
     if (attempts.length === 3) return response.end('fixture success');
     response.writeHead(429, { 'retry-after': '6', 'content-type': 'application/json' });
     response.end('{"error":{"code":"fixture_busy"}}');
@@ -94,6 +101,7 @@ async function configuredHost(config, clipboard) {
           notifications.push({ message, choices });
           if (choices.includes(chooseErrorAction)) return chooseErrorAction;
         },
+        async showWarningMessage(message, ...choices) { notifications.push({ message, choices }); },
         async showInformationMessage(message) { notifications.push({ message }); },
         createOutputChannel(...args) {
           const output = vscode.window.createOutputChannel(...args);
@@ -189,8 +197,17 @@ async function configuredHost(config, clipboard) {
     assert.equal(success.status, 200);
     assert.equal(await success.text(), 'fixture success');
     assert.deepEqual(attempts, Array(3).fill('Bearer fixture-upstream-key'));
+    for (let i = 0; i < 2; i++) assert.match(await (await send(key)).text(), /private-text/);
+    assert.equal(owner.notifications.filter(n => n.message.includes('without [DONE]')).length, 1);
+    await assert.rejects(send(key).then(r => r.text()));
+    await until(() => owner.notifications.some(n => n.message.includes('interrupted')));
+    assert.ok(!JSON.stringify([owner.logs, owner.notifications]).includes('private-text'));
     await owner.run('stop');
     assert.equal(await listening(port), false);
+    await set('streamIdleSeconds', -1);
+    await owner.run('start');
+    assert.match(owner.notifications.at(-1).message, /streamIdleSeconds/);
+    await set('streamIdleSeconds', undefined);
 
     for (const invalid of [0, 1.5, 2147484]) {
       await set('waitBudgetSeconds', invalid);
@@ -273,6 +290,7 @@ exports.run = async function run() {
   const clipboard = vscode.env.clipboard;
   const original = await clipboard.readText();
   const config = vscode.workspace.getConfiguration('rateLimitProxy');
+  assert.equal(config.inspect('streamIdleSeconds')?.defaultValue, 300);
   assert.equal(config.inspect('waitBudgetSeconds')?.defaultValue, 80);
   assert.equal(extension.packageJSON.contributes.configuration.properties['rateLimitProxy.waitBudgetSeconds'].scope, 'application');
   await vscode.commands.executeCommand('rateLimitProxy.openWaitBudget');

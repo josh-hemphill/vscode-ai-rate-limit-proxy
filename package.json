@@ -112,6 +112,14 @@
           "scope": "application",
           "description": "Wait budget for response headers in seconds, including upload, queueing and any retry. Defaults to 80. Restart the proxy after changing this setting."
         },
+        "rateLimitProxy.streamIdleSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483,
+          "default": 300,
+          "scope": "application",
+          "description": "Maximum silence between chunks of a successful event stream, including the first chunk after headers. Restart the proxy after changing this setting."
+        },
         "rateLimitProxy.transientCodes": {
           "type": "array",
           "items": {
