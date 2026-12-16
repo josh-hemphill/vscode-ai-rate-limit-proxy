@@ -112,7 +112,7 @@ async function configuredHost(config, clipboard) {
         },
         async showWarningMessage(message, ...choices) {
           notifications.push({ message, choices });
-          if (choices[0]?.modal) return confirmation;
+          if (choices[0]?.modal) return Array.isArray(confirmation) ? confirmation.shift() : confirmation;
         },
         async showInformationMessage(message) { notifications.push({ message }); },
         createOutputChannel(...args) {
@@ -269,12 +269,32 @@ async function configuredHost(config, clipboard) {
     assert.equal(await listening(port), true);
     await scoped.run('stop');
 
-    await owner.manage(['work', upstreamUrl, 'work-one', 'work-two', ''], [0, 0, 0], undefined);
+    await owner.manage(['work', upstreamUrl, 'work-one', 'work-two', ''], [0, 0, 0, 0], undefined);
     const storedProfiles = () => [...shared.keys()].filter(k => k.startsWith('rateLimitProxy.profile.'));
     assert.equal(storedProfiles().length, 0);
-    await owner.manage(['work', upstreamUrl, 'work-one', 'work-two', ''], [0, 0, 0], 'Save');
+    await owner.manage(['work', upstreamUrl, 'work-one', 'work-two', ''], [0, 0, 0, 0], 'Save');
     assert.equal(storedProfiles().length, 1);
+    const readProfile = () => JSON.parse(shared.get(storedProfiles()[0]));
+    const originalProfile = readProfile();
+    assert.equal(originalProfile.strategy, 'sticky');
+    assert.equal(originalProfile.allowKeyFailover, false);
+    await owner.manage([], [1, 4, 1], undefined);
+    assert.deepEqual(readProfile(), originalProfile);
+    await owner.manage([], [1, 4, 1], 'Save');
+    assert.equal(readProfile().strategy, 'roundRobin');
+    await owner.manage([], [1, 4, 1], 'Save');
+    assert.equal(readProfile().strategy, 'sticky');
+    await owner.manage([], [1, 1, 1], ['Copy & Allow Failover', 'Save']);
+    assert.equal(readProfile().allowKeyFailover, true);
+    await owner.manage(['work-three', 'work-four', ''], [1, 0], 'Save');
+    assert.equal(readProfile().allowKeyFailover, false);
+    assert.equal(readProfile().localKey, originalProfile.localKey);
+    const legacy = readProfile();
+    delete legacy.strategy;
+    delete legacy.allowKeyFailover;
+    shared.set(storedProfiles()[0], JSON.stringify(legacy));
     await owner.run('start');
+    assert.ok(owner.logs.some(line => line.includes('[work] Sticky conversations') && line.includes('Same-key retry only')));
     await owner.run('copyKey');
     assert.equal(await clipboard.readText(), key, 'default key survives adding another route');
     await other.manage([], [1, 2], 'Remove');

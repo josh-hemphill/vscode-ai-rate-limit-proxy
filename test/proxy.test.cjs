@@ -688,14 +688,14 @@ test('completion marker handles byte boundaries, long lines, multiline data and 
   }
 });
 
-async function poolFixture(t, handler, limits = {}) {
+async function poolFixture(t, handler, limits = {}, routing = {}) {
   const { startListener } = require('../out/proxy');
   const { passThrough } = require('../out/profiles');
   const { config, proxy, attempts } = await setup(t, handler);
   await proxy.stop();
   const events = [];
   const listener = await startListener({ port: 0 }, [
-    { ...config, id: 'alpha', keys: ['one', 'two'] },
+    { ...config, id: 'alpha', keys: ['one', 'two'], ...routing },
     { ...config, id: 'beta', keys: ['three'], auth: 'x-api-key', localKey: 'beta-local',
       upstream: config.upstream.replace('/custom/', '/other/'), retry: passThrough },
   ], { ca, limits: { ...shortLimits, ...limits }, onEvent: e => events.push(e) });
@@ -806,4 +806,170 @@ test('concurrent routes reach independent HTTPS origins with only their assigned
     assert.deepEqual(attempt.body, bytes);
     assert.equal(attempt.headers[localKeyHeader], undefined);
   }
+});
+
+const chat = (text, followup = false) => Buffer.from(JSON.stringify({
+  model: 'fixture',
+  messages: [
+    { role: 'system', content: followup ? 'more context' : 'start' },
+    { role: 'user', content: followup ? [{ type: 'text', text }] : text },
+    ...(followup ? [{ role: 'assistant', content: 'tool result' }, { role: 'user', content: 'next' }] : []),
+  ],
+}));
+const slots = attempts => attempts.map(a => a.headers.authorization);
+
+test('sticky is the default for old and new profiles; round robin deliberately ignores hints', async t => {
+  for (const strategy of [undefined, 'sticky', 'roundRobin']) {
+    const { alpha, attempts, events } = await poolFixture(t, (_req, res) => res.end(), {}, { strategy });
+    for (const body of [chat('a'), chat('a', true), chat('b'), chat('a'), chat('b', true)]) {
+      assert.equal((await begin(alpha, { body }).result).status, 200);
+    }
+    const expected = strategy === 'roundRobin' ? ['one', 'two', 'one', 'two', 'one'] : ['one', 'one', 'two', 'one', 'two'];
+    assert.deepEqual(slots(attempts), expected.map(k => 'Bearer ' + k));
+    assert.ok(!events.some(e => e.kind === 'no-affinity'));
+  }
+});
+
+test('explicit conversation hints are local, and unidentifiable requests rotate without a binding', async t => {
+  const { alpha, attempts, events } = await poolFixture(t, (_req, res) => res.end());
+  const header = 'x-rate-limit-proxy-conversation-id';
+  const headers = { [header]: 'first-private-id' };
+  await begin(alpha, { headers, body: chat('secret-opener') }).result;
+  await begin(alpha, { headers, body: chat('other-opener') }).result;
+  await begin(alpha, { headers: { [header]: 'second-id' }, body: chat('secret-opener') }).result;
+  await begin(alpha, { body: bytes }).result;
+  await begin(alpha, { body: bytes }).result;
+  assert.deepEqual(slots(attempts), ['Bearer one', 'Bearer one', 'Bearer two', 'Bearer one', 'Bearer two']);
+  assert.ok(attempts.every(a => !(header in a.headers)));
+  assert.equal(events.filter(e => e.kind === 'no-affinity').length, 2);
+  assert.doesNotMatch(JSON.stringify(events), /private-id|secret-opener/);
+});
+
+test('busy affinity serializes simultaneous turns without blocking unrelated chats; cooldown remaps queued turns', async t => {
+  for (const rejected of [false, true]) {
+    let respond;
+    const { alpha, attempts, events } = await poolFixture(t, (_req, res, count) => {
+      if (count !== 1) return res.end('ok');
+      respond = () => rejected ? throttled(res, transient, { 'retry-after': '20' }) : res.end('ok');
+    }, {}, { allowKeyFailover: true });
+    const first = begin(alpha, { body: chat('open') });
+    await until(() => respond);
+    const same = begin(alpha, { body: chat('open', true) });
+    await until(() => events.filter(e => e.kind === 'accepted').length === 2);
+    assert.equal((await begin(alpha, { body: chat('unrelated') }).result).status, 200);
+    assert.equal(attempts.length, 2);
+    assert.deepEqual(attempts[1].body, chat('unrelated'));
+    respond();
+    assert.equal((await first.result).status, 200);
+    assert.equal((await same.result).status, 200);
+    assert.deepEqual(slots(attempts), rejected
+      ? ['Bearer one', 'Bearer two', 'Bearer two', 'Bearer two']
+      : ['Bearer one', 'Bearer two', 'Bearer one']);
+  }
+});
+
+test('verified alternate-key replay preserves bytes, idempotency and affinity after recovery', async t => {
+  const { alpha, attempts, events } = await poolFixture(t, (_req, res, count) => {
+    if (count === 1) return throttled(res, transient, { 'retry-after': '0' });
+    res.end('accepted');
+  }, {}, { allowKeyFailover: true });
+  await begin(alpha, { body: chat('open'), headers: { 'idempotency-key': 'test-id' } }).result;
+  assert.deepEqual(attempts[1].body, attempts[0].body);
+  assert.equal(attempts[1].headers['idempotency-key'], 'test-id');
+  await sleep(300);
+  await begin(alpha, { body: chat('open', true) }).result;
+  await begin(alpha, { body: chat('other') }).result;
+  assert.deepEqual(slots(attempts), ['Bearer one', 'Bearer two', 'Bearer two', 'Bearer one']);
+  assert.equal(events.filter(e => e.kind === 'failover' && e.previousSlot === 1 && e.slot === 2).length, 1);
+});
+
+test('legacy authorization, round robin and short budgets never replay across keys', async t => {
+  for (const routing of [{}, { strategy: 'roundRobin', allowKeyFailover: true }, { allowKeyFailover: true }]) {
+    const limits = !routing.strategy && routing.allowKeyFailover ? { budgetMs: 1000, responseReserveMs: 1200 } : {};
+    const { alpha, attempts } = await poolFixture(t, (_req, res, count) => {
+      if (count === 1) return throttled(res, transient, { 'retry-after': '10' });
+      res.end();
+    }, limits, routing);
+    assert.equal((await begin(alpha, { body: chat('a') }).result).status, 429);
+    assert.equal(attempts.length, 1);
+    assert.equal((await begin(alpha, { body: chat('a') }).result).status, 200);
+    assert.deepEqual(slots(attempts), ['Bearer one', 'Bearer two']);
+  }
+});
+
+test('a second classified 429 ends failover and publishes both cooldowns', async t => {
+  const { alpha, attempts } = await poolFixture(t, (_req, res, count) => {
+    throttled(res, transient, { 'retry-after': String(count * 10) });
+  }, {}, { allowKeyFailover: true });
+  const result = await begin(alpha, { body: chat('a') }).result;
+  assert.equal(result.status, 429);
+  assert.equal(result.headers['retry-after'], '20');
+  const exhausted = await begin(alpha, { body: chat('a') }).result;
+  assert.equal(exhausted.status, 429);
+  assert.equal(exhausted.headers['retry-after'], '10');
+  assert.deepEqual(slots(attempts), ['Bearer one', 'Bearer two']);
+});
+
+test('failover cannot follow terminal, ambiguous, network or committed responses', async t => {
+  for (const mode of ['terminal', 'unknown', 'ambiguous', 'network', 'stream']) {
+    const { alpha, attempts } = await poolFixture(t, (_req, res) => {
+      if (mode === 'network') return res.destroy();
+      if (mode === 'stream') {
+        res.write('partial');
+        return setTimeout(() => res.destroy(), 30);
+      }
+      res.writeHead(429, { 'retry-after': '1', 'content-type': 'application/json' });
+      if (mode === 'ambiguous') return res.end('{"error":{"code":"tokens_busy","code":"quota_hold"}}');
+      res.end(JSON.stringify({ error: mode === 'terminal' ? { code: 'tokens_busy', type: 'quota_hold' } : { code: 'other' } }));
+    }, {}, { allowKeyFailover: true });
+    const result = begin(alpha, { body: chat('a') }).result;
+    if (mode === 'stream') await assert.rejects(result);
+    else assert.equal((await result).status, mode === 'network' ? 502 : 429);
+    assert.deepEqual(slots(attempts), ['Bearer one']);
+  }
+});
+
+test('operator cancellation and client disconnect both prevent queued alternate dispatch', async t => {
+  for (const disconnect of [false, true]) {
+    let release;
+    const { alpha, attempts, events, listener } = await poolFixture(t, (_req, res, count) => {
+      if (count === 1) release = () => res.end('ok');
+      else throttled(res, transient, { 'retry-after': '1' });
+    }, {}, { allowKeyFailover: true });
+    const busy = begin(alpha, { body: chat('busy') });
+    await until(() => release);
+    const held = begin(alpha, { body: chat('blocked') });
+    await until(() => events.some(e => e.kind === 'cooldown'));
+    if (disconnect) {
+      const cancelled = assert.rejects(held.result);
+      held.cancel();
+      await cancelled;
+      await until(() => events.some(e => e.kind === 'cancelled'));
+    } else {
+      assert.equal(listener.cancelPendingRetries('alpha'), 1);
+      assert.deepEqual((await held.result).body, errorBytes);
+    }
+    release();
+    await busy.result;
+    assert.equal(attempts.length, 2);
+  }
+});
+
+test('the same opener can have independent assignments on two sticky routes', async t => {
+  const { startListener } = require('../out/proxy');
+  const { config, proxy, attempts } = await setup(t, (_req, res) => res.end('ok'));
+  await proxy.stop();
+  const listener = await startListener({ port: 0 }, [
+    { ...config, id: 'alpha', keys: ['a1', 'a2'] },
+    { ...config, id: 'beta', keys: ['b1', 'b2'], localKey: 'other' },
+  ], { ca });
+  t.after(() => listener.stop());
+  const alpha = listener.endpoint;
+  const beta = alpha.replace('/alpha/', '/beta/');
+  await begin(alpha, { body: chat('shared') }).result;
+  await begin(beta, { body: chat('another'), auth: 'other' }).result;
+  await begin(beta, { body: chat('shared'), auth: 'other' }).result;
+  await begin(alpha, { body: chat('shared', true) }).result;
+  await begin(beta, { body: chat('shared', true), auth: 'other' }).result;
+  assert.deepEqual(slots(attempts), ['Bearer a1', 'Bearer b1', 'Bearer b2', 'Bearer a1', 'Bearer b2']);
 });

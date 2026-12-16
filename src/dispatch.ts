@@ -11,6 +11,7 @@ interface Grant {
 
 interface Waiter {
   readonly latest: number;
+  readonly affinity?: string;
   readonly pinned: number | undefined;
   readonly signal: AbortSignal;
   readonly resolve: (grant: Grant) => void;
@@ -23,14 +24,32 @@ interface Waiter {
 export class DispatchQueue {
   private readonly waiting: Waiter[] = [];
   private readonly slots: { held: boolean; until: number }[];
+  // Keep active assignments separate: eviction must never split simultaneous
+  // turns of one conversation across two healthy slots.
+  private readonly active = new Map<string, number>();
+  private readonly recent = new Map<string, { index: number; expires: number }>();
   private cursor = 0;
   private timer: NodeJS.Timeout | undefined;
 
-  constructor(private readonly now: () => number, count: number) {
+  constructor(private readonly now: () => number, count: number,
+    private readonly capacity = 1024, private readonly ttlMs = 60 * 60 * 1000) {
     this.slots = Array.from({ length: count }, () => ({ held: false, until: 0 }));
   }
 
-  enter(latest: number, signal: AbortSignal, pinned?: number): Promise<Grant> {
+  prune(now = this.now()): void {
+    // Release order is also expiry order.
+    for (const [id, entry] of this.recent) {
+      if (entry.expires > now && this.recent.size <= this.capacity) break;
+      this.recent.delete(id);
+    }
+  }
+
+  clearAffinity(): void {
+    this.active.clear();
+    this.recent.clear();
+  }
+
+  enter(latest: number, signal: AbortSignal, pinned?: number, affinity?: string): Promise<Grant> {
     signal.throwIfAborted();
     return new Promise((resolve, reject) => {
       const cancel = () => {
@@ -38,7 +57,7 @@ export class DispatchQueue {
         reject(signal.reason);
         this.pump();
       };
-      const waiter = { latest, signal, resolve, reject, cancel, pinned };
+      const waiter = { latest, signal, resolve, reject, cancel, pinned, affinity };
       this.waiting.push(waiter);
       signal.addEventListener('abort', cancel, { once: true });
       this.pump();
@@ -53,11 +72,15 @@ export class DispatchQueue {
   private pump(): void {
     clearTimeout(this.timer);
     const now = this.now();
+    this.prune(now);
     let wake = Infinity;
     for (const waiter of [...this.waiting]) {
-      const { pinned, latest } = waiter;
-      const order = pinned === undefined
-        ? this.slots.map((_, i) => (this.cursor + i) % this.slots.length) : [pinned];
+      const { affinity, pinned, latest } = waiter;
+      const bound = affinity === undefined ? undefined : this.active.get(affinity) ?? this.recent.get(affinity)?.index;
+      // A held slot is still healthy. Lose affinity only for a published cooldown.
+      const preferred = pinned ?? (bound !== undefined && this.slots[bound].until <= now ? bound : undefined);
+      const order = preferred === undefined
+        ? this.slots.map((_, i) => (this.cursor + i) % this.slots.length) : [preferred];
       const cooldown = Math.min(...order.map(i => this.slots[i].until));
       if (now >= latest || cooldown >= latest) {
         this.remove(waiter);
@@ -75,8 +98,15 @@ export class DispatchQueue {
       this.remove(waiter);
       const slot = this.slots[index];
       slot.held = true;
-      if (pinned === undefined) this.cursor = (index + 1) % this.slots.length;
+      if (affinity !== undefined) {
+        this.recent.delete(affinity);
+        this.active.set(affinity, index);
+      }
+      if (preferred === undefined) this.cursor = (index + 1) % this.slots.length;
       waiter.resolve({ index, release: (until = 0) => {
+        if (affinity !== undefined && this.active.delete(affinity)) {
+          this.recent.set(affinity, { index, expires: this.now() + this.ttlMs });
+        }
         slot.held = false;
         slot.until = until;
         this.pump();

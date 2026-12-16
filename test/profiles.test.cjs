@@ -166,3 +166,11 @@ test('a failed publication and failed rollback reports unused credentials withou
   assert.equal(cache.size, 2);
   assert.deepEqual(await store.snapshot(), [profile]);
 });
+
+test('reject unknown strategies and non-boolean authorization without making a change', async t => {
+  const store = new ProfileStore(await directory(t), storage(new Map()));
+  for (const fields of [{ strategy: 'unknown' }, { strategy: null }, { allowKeyFailover: 'true' }]) {
+    await assert.rejects(store.commit(profile.id, undefined, { ...profile, ...fields }));
+    assert.equal((await store.list()).size, 0);
+  }
+});

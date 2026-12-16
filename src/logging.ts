@@ -10,6 +10,10 @@ function detail(event: ProxyEvent): string {
   switch (event.kind) {
     case 'accepted':
       return 'Accepted request.';
+    case 'no-affinity':
+      return 'No conversation hint. Selecting the next available key.';
+    case 'failover':
+      return `Verified 429 on key ${event.previousSlot}. Retrying once on this key.`;
     case 'complete':
       if (event.completion === 'missing-marker') return 'SSE ended without [DONE]. Some providers omit this marker. Check for a follow-up request.';
       return event.completion === 'done' ? 'SSE completed with [DONE].' : 'HTTP response complete.';
