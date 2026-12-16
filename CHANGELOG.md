@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-16
+
+- Run up to eight named endpoints at once in VS Code. Use **AI Rate Limit Proxy: Manage Endpoints** to give each endpoint its own URL, credentials and retry policy. Existing single-key setups keep working.
+- Choose **Sticky conversations** (the default) or **Round robin** for each multi-key endpoint. Sticky routing tries to keep a chat on one key and moves new requests away from keys in a verified cooldown.
+- To retry a rejected request on another key, choose **Change Retry Policy** → **Review and copy current retry settings** → **Copy & Allow Failover**. Enable this only for interchangeable keys when the provider documents key-specific rejection before generation and permits retrying on another key.
+- Keep quiet event streams open for up to 300 seconds by default, up from 30. Adjust `rateLimitProxy.streamIdleSeconds` in User Settings. Per-request logs help diagnose interrupted chats after tool calls and sub-agent work.
+- Restore the 80-second wait budget when the setting is missing. Use **AI Rate Limit Proxy: Open Wait Budget Settings** to change it.
+
+### Commits
+
+- Serialize pinned replays with remapped turns and flag revoked failover consent
+- Default endpoint pools to sticky conversations with scoped 429 failover
+- Reject duplicate default credentials before saving and report incomplete cleanup
+- Serve named VS Code endpoints with isolated credentials and optional per-key balancing
+- Protect quiet SSE turns and distinguish stream endings per request
+- Expose wait budget in Settings from the palette and startup errors, and default safely
+
 ## [0.1.2] - 2026-12-14
 
 - Configure the response-header wait budget in VS Code or the standalone proxy. The default remains 80 seconds.
