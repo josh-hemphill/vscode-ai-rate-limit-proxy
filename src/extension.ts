@@ -1,8 +1,10 @@
 import { randomBytes } from 'node:crypto';
 import * as vscode from 'vscode';
-import { defaultStreamIdleSeconds, validateStreamIdleSeconds, defaultWaitBudgetSeconds, loopback, route, startProxy, upstreamHeader, validateUpstream, validateWaitBudgetSeconds } from './proxy';
+import { defaultStreamIdleSeconds, validateStreamIdleSeconds, defaultWaitBudgetSeconds, loopback, pathFor, validId, startListener, validateEndpoints, upstreamHeader, validateUpstream, validateWaitBudgetSeconds } from './proxy';
 import { describeProxyEvent } from './logging';
-import type { ProxyConfig, ProxyEvent, RunningProxy } from './proxy';
+import { ProfileError, ProfileStore, passThrough } from './profiles';
+import type { Profile } from './profiles';
+import type { Endpoint, ProxyConfig, ProxyEvent, RunningProxy } from './proxy';
 
 const namespace = 'rateLimitProxy';
 const storedUpstreamKey = 'rateLimitProxy.upstreamCredential';
@@ -97,7 +99,7 @@ const authChoices = [
   { label: 'x-api-key', value: 'x-api-key' },
 ] as const;
 
-async function configure(context: vscode.ExtensionContext): Promise<void> {
+async function configure(context: vscode.ExtensionContext, store: ProfileStore): Promise<void> {
   const current = userSetting<unknown>('upstreamUrl');
   const entered = await vscode.window.showInputBox({
     title: 'AI Rate Limit Proxy · Upstream HTTPS URL',
@@ -140,9 +142,15 @@ async function configure(context: vscode.ExtensionContext): Promise<void> {
   if (key === undefined) return;
   const value = key || (reuse ? credential.key : '');
   upstreamHeader(auth.value, value);
-  await configuration().update('upstreamAuth', auth.value, vscode.ConfigurationTarget.Global);
-  await configuration().update('upstreamUrl', endpoint, vscode.ConfigurationTarget.Global);
-  await context.secrets.store(storedUpstreamKey, JSON.stringify({ upstream: endpoint, key: value }));
+  await store.withSnapshot(async profiles => {
+    const conflict = profiles.find(profile => profile.upstream === endpoint && profile.keys.includes(value));
+    if (conflict) {
+      throw new SetupError(`This URL and provider key already belong to ${conflict.id}. Use a different key or change that endpoint in Manage Endpoints. No changes saved.`);
+    }
+    await configuration().update('upstreamAuth', auth.value, vscode.ConfigurationTarget.Global);
+    await configuration().update('upstreamUrl', endpoint, vscode.ConfigurationTarget.Global);
+    await context.secrets.store(storedUpstreamKey, JSON.stringify({ upstream: endpoint, key: value }));
+  });
   void vscode.window.showInformationMessage(
     'AI Rate Limit Proxy saved. Review the provider’s retry rules, then start or restart the proxy.',
     'Open Retry Settings',
@@ -150,6 +158,146 @@ async function configure(context: vscode.ExtensionContext): Promise<void> {
     if (choice) return vscode.commands.executeCommand('workbench.action.openSettings', '@ext:' + context.extension.id);
     return undefined;
   });
+}
+
+const newKey = () => randomBytes(32).toString('base64url');
+const nameOf = (endpoint: Endpoint) => endpoint.id ?? 'default';
+const localUrl = (port: number, id?: string) => `http://${loopback}:${port}${pathFor(id)}`;
+
+async function defaultEndpoint(context: vscode.ExtensionContext, localKey: string): Promise<Endpoint | undefined> {
+  const raw = userSetting<unknown>('upstreamUrl');
+  if (typeof raw === 'string' && !raw.trim()) return undefined;
+  const upstream = parseUrl(raw, true).href;
+  const credential = await getCredential(context.secrets);
+  if (!credential || credential.upstream !== upstream) {
+    throw new SetupError('Run AI Rate Limit Proxy: Configure to store the key for this endpoint.', true);
+  }
+  const auth = userSetting<ProxyConfig['auth']>('upstreamAuth');
+  if (!authChoices.some(choice => choice.value === auth)) throw new SetupError('Select an upstream authentication mode.');
+  return { upstream, auth, localKey, keys: [credential.key], retry: readRetryPolicy() };
+}
+
+async function choosePolicy(): Promise<Endpoint['retry'] | undefined> {
+  const choice = await vscode.window.showQuickPick(['Pass through 429s', 'Review and copy current retry settings'], {
+    title: 'Retry and cooldown policy for this endpoint', ignoreFocusOut: true,
+  });
+  if (!choice) return;
+  if (choice === 'Pass through 429s') return passThrough;
+  const policy = readRetryPolicy();
+  const action = await vscode.window.showWarningMessage(
+    'Copy these rules only if this provider guarantees rejection before generation.',
+    { modal: true, detail: JSON.stringify(policy, null, 2) }, 'Copy Rules',
+  );
+  return action === 'Copy Rules' ? policy : undefined;
+}
+
+async function enterKeys(id: string): Promise<string[] | undefined> {
+  const keys: string[] = [];
+  while (keys.length < 8) {
+    const value = await vscode.window.showInputBox({
+      title: `${id} · Provider key ${keys.length + 1} of up to 8`,
+      prompt: keys.length ? 'Press Enter with an empty field to finish. Additional keys enable round robin. Use interchangeable keys only.'
+        : 'Enter a provider key. You can add more for round robin on the next step.',
+      password: true, ignoreFocusOut: true,
+      validateInput: text => {
+        if (!text && keys.length) return;
+        if (keys.includes(text)) return 'That key is already in this pool.';
+        if (!/^[!-~]+$/.test(text)) return 'Enter a nonempty API key without spaces.';
+        return;
+      },
+    });
+    if (value === undefined) return;
+    if (!value) break;
+    keys.push(value);
+  }
+  return keys;
+}
+
+async function addProfile(entries: Map<string, string>): Promise<Profile | undefined> {
+  const id = await vscode.window.showInputBox({
+    title: 'Add Endpoint · Public name for the local URL and logs', ignoreFocusOut: true,
+    prompt: 'Use a short name such as work or personal. Do not include secrets.',
+    validateInput: text => !validId(text) ? 'Use 1–32 lowercase letters, digits or hyphens. Start with a letter. “default” is reserved.'
+      : entries.has(text) ? 'That name is already in use.' : undefined,
+  });
+  if (!id) return;
+  const url = await vscode.window.showInputBox({
+    title: `${id} · Full HTTPS Chat Completions URL`, ignoreFocusOut: true,
+    prompt: 'Use only routing parameters in the URL. Enter credentials separately.',
+    validateInput: text => {
+      try { parseUrl(text); return; } catch (error) { return (error as Error).message; }
+    },
+  });
+  if (!url) return;
+  const auth = await vscode.window.showQuickPick(authChoices, { title: `${id} · Authentication`, ignoreFocusOut: true });
+  if (!auth) return;
+  const keys = await enterKeys(id);
+  if (!keys) return;
+  const retry = await choosePolicy();
+  if (!retry) return;
+  return { id, upstream: parseUrl(url).href, auth: auth.value, localKey: newKey(), keys, retry };
+}
+
+async function manageEndpoints(context: vscode.ExtensionContext, store: ProfileStore, running: boolean): Promise<void> {
+  const entries = await store.list();
+  const options = [...entries.keys()].map(id => ({ label: id, description: 'Inspect or manage', id }));
+  if (entries.size < 8) options.unshift({ label: 'Add Endpoint', description: 'New URL or key pool', id: '' });
+  const item = await vscode.window.showQuickPick(options, {
+    title: 'Manage Endpoints · Use Configure for the default endpoint', ignoreFocusOut: true,
+  });
+  if (!item) return;
+  if (running && !item.id) throw new SetupError('Stop the proxy in this window before adding endpoints.');
+  let id = item.id;
+  const revision = entries.get(id);
+  let next: Profile | undefined;
+  if (!revision) {
+    next = await addProfile(entries);
+    if (!next) return;
+    id = next.id;
+  } else {
+    let current: Profile | undefined;
+    try {
+      current = await store.read(id, revision);
+    } catch (error) {
+      if (!(error instanceof ProfileError)) throw error;
+    }
+    const actions = current ? ['Replace Provider Keys', 'Change Retry Policy', 'Remove Endpoint', 'View Details'] : ['Remove Endpoint'];
+    const info = current ? `${current.upstream} · ${current.auth} · ${current.keys.length} key(s) · ${JSON.stringify(current.retry)}`
+      : 'Cannot read credentials. Reload the window before considering removal.';
+    if (running) {
+      void vscode.window.showInformationMessage(`${id} · Stop before editing`, { modal: true, detail: info });
+      return;
+    }
+    const action = await vscode.window.showQuickPick(actions, {
+      title: `Manage · ${id}`, placeHolder: current ? `${current.keys.length} key(s) · ${current.upstream}` : info,
+      ignoreFocusOut: true,
+    });
+    if (action === 'View Details') {
+      await vscode.window.showInformationMessage(id, { modal: true, detail: info });
+      return;
+    }
+    if (!action) return;
+    if (action === 'Replace Provider Keys' && current) {
+      const keys = await enterKeys(id);
+      if (!keys) return;
+      next = { ...current, keys };
+    } else if (action === 'Change Retry Policy' && current) {
+      const retry = await choosePolicy();
+      if (!retry) return;
+      next = { ...current, retry };
+    } else if (action !== 'Remove Endpoint') return;
+  }
+  const verb = next ? 'Save' : 'Remove';
+  const detail = next ? `${next.upstream} · ${next.auth} · ${next.keys.length} key(s). ${next.keys.length > 1 ? 'Requests rotate across keys.' : ''}`
+    : 'Recreating this endpoint will generate a different local key.';
+  const confirmed = await vscode.window.showWarningMessage(`${verb} endpoint ${id}?`, {
+    modal: true, detail: detail + ' Other windows keep serving their current configuration until stopped. Stop and start in the owning window.',
+  }, verb);
+  if (confirmed !== verb) return;
+  const cleaned = await store.commit(id, revision, next, () => defaultEndpoint(context, newKey()));
+  const message = `${id} ${next ? 'saved' : 'removed'}. Stop any running proxy in its owning window, then Start to apply.`;
+  if (cleaned) void vscode.window.showInformationMessage(message);
+  else void vscode.window.showWarningMessage(message + ' Old stored credentials could not be deleted. Revoke retired keys with the provider.');
 }
 
 let deactivateProxy: (() => Thenable<unknown>) | undefined;
@@ -161,7 +309,16 @@ export function activate(context: vscode.ExtensionContext): void {
   status.command = namespace + '.showOutput';
   context.subscriptions.push(output, status);
 
-  let running: { proxy: RunningProxy; localKey: string } | undefined;
+  const store = new ProfileStore(context.globalStorageUri.fsPath, context.secrets);
+  let running: { proxy: RunningProxy; endpoints: Endpoint[]; port: number } | undefined;
+
+  async function select(endpoints: Endpoint[], title: string): Promise<Endpoint | undefined> {
+    if (endpoints.length === 1) return endpoints[0];
+    const item = await vscode.window.showQuickPick(endpoints.map(endpoint => ({
+      label: nameOf(endpoint), description: `${endpoint.keys.length} provider key(s)`,
+    })), { title });
+    return endpoints.find(endpoint => nameOf(endpoint) === item?.label);
+  }
   let waitUntil = 0;
   let ticker: NodeJS.Timeout | undefined;
   let queue = Promise.resolve();
@@ -177,6 +334,13 @@ export function activate(context: vscode.ExtensionContext): void {
       status.hide();
       return;
     }
+    const count = running.endpoints.length;
+    if (count > 1 || running.endpoints[0].keys.length > 1) {
+      status.text = `$(plug) AI Proxy · ${count} endpoint${count > 1 ? 's' : ''}`;
+      status.tooltip = 'Open logs for per-key cooldowns and requests.';
+      status.show();
+      return;
+    }
     const seconds = Math.ceil((waitUntil - performance.now()) / 1000);
     status.text = seconds === Infinity ? '$(clock) AI Proxy paused'
       : seconds > 0 ? `$(clock) AI Proxy ${seconds}s` : '$(plug) AI Proxy';
@@ -190,7 +354,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const warned = new Map<string, number>();
   function report(event: ProxyEvent): void {
-    if (event.kind === 'cooldown') {
+    if (event.kind === 'cooldown' && running?.endpoints.length === 1 && running.endpoints[0].keys.length === 1) {
       const wait = event.waitMs;
       waitUntil = Math.max(waitUntil, performance.now() + wait);
       updateStatus();
@@ -212,16 +376,18 @@ export function activate(context: vscode.ExtensionContext): void {
   async function start(): Promise<void> {
     if (running) return;
     if (!usableDesktop()) throw new SetupError('Use a trusted local desktop VS Code workspace.');
-    const upstreamUrl = userSetting<unknown>('upstreamUrl');
-    if (typeof upstreamUrl === 'string' && !upstreamUrl.trim()) {
+    const savedKey = await context.secrets.get(storedLocalKey);
+    const legacy = await defaultEndpoint(context, savedKey || newKey());
+    const endpoints: Endpoint[] = await store.snapshot();
+    if (legacy) endpoints.unshift(legacy);
+    if (!endpoints.length) {
       throw new SetupError('Run AI Rate Limit Proxy: Configure to set up the upstream endpoint.', true);
     }
-    const endpoint = parseUrl(upstreamUrl, true).href;
-    const credential = await getCredential(context.secrets);
-    if (!credential || credential.upstream !== endpoint) throw new SetupError('Run AI Rate Limit Proxy: Configure to store the key for this endpoint.', true);
-    const auth = userSetting<ProxyConfig['auth']>('upstreamAuth');
-    if (!authChoices.some((choice) => choice.value === auth)) throw new SetupError('Select an upstream authentication mode.');
-    const retry = readRetryPolicy();
+    try {
+      validateEndpoints(endpoints);
+    } catch {
+      throw new SetupError('Check endpoint keys. Use distinct keys for the same upstream URL, including the default endpoint.');
+    }
     const port = configuredPort();
     const waitBudgetSeconds = configuredWaitBudget();
     let streamIdleSeconds: number;
@@ -230,11 +396,9 @@ export function activate(context: vscode.ExtensionContext): void {
     } catch (error) {
       throw new SetupError(`Check rateLimitProxy.streamIdleSeconds in User Settings. ${(error as Error).message}`);
     }
-    const savedKey = await context.secrets.get(storedLocalKey);
-    const key = savedKey || randomBytes(32).toString('base64url');
     let proxy: RunningProxy;
     try {
-      proxy = await startProxy({ port, upstream: endpoint, auth, upstreamKey: credential.key, localKey: key, retry, waitBudgetSeconds, streamIdleSeconds }, { onEvent: report });
+      proxy = await startListener({ port, waitBudgetSeconds, streamIdleSeconds }, endpoints, { onEvent: report });
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code === 'EADDRINUSE') {
         throw new SetupError(`Proxy port ${port} is in use. Stop the other listener or change the port and Custom Endpoint URL.`);
@@ -242,18 +406,20 @@ export function activate(context: vscode.ExtensionContext): void {
       throw error;
     }
     // Only persist a new key after acquiring the listener.
-    if (!savedKey) {
+    if (legacy && !savedKey) {
       try {
-        await context.secrets.store(storedLocalKey, key);
+        await context.secrets.store(storedLocalKey, legacy.localKey);
       } catch (error) {
         await proxy.stop();
         throw error;
       }
     }
-    running = { proxy, localKey: key };
-    output.info(`Listening on ${proxy.endpoint}.`);
-    if (!retry.transientCodes.length && !retry.trustHeaderOnly429 && !retry.trustJsonSeconds429) {
-      output.info('No provider retry rule configured. Upstream 429 responses are passed through.');
+    running = { proxy, endpoints, port };
+    for (const { id, retry, keys } of endpoints) {
+      output.info(`Listening on ${localUrl(port, id)} with ${keys.length} provider key(s).`);
+      if (!retry.transientCodes.length && !retry.trustHeaderOnly429 && !retry.trustJsonSeconds429) {
+        output.info(`[${id ?? 'default'}] No provider retry rule configured. Upstream 429 responses are passed through.`);
+      }
     }
     updateStatus();
   }
@@ -277,7 +443,7 @@ export function activate(context: vscode.ExtensionContext): void {
   }
 
   function reportSetupError(error: unknown, fallback: string, automatic = false): void {
-    const message = error instanceof SetupError ? error.message : fallback;
+    const message = error instanceof SetupError || error instanceof ProfileError ? error.message : fallback;
     output.info(message);
     const actions: string[] = [];
     if (error instanceof SetupError && error.offerConfigure) actions.push('Configure');
@@ -302,12 +468,16 @@ export function activate(context: vscode.ExtensionContext): void {
       })));
   }
 
+  register('manageEndpoints', async () => {
+    if (!usableDesktop()) throw new SetupError('Use a trusted local desktop VS Code workspace.');
+    await manageEndpoints(context, store, !!running);
+  });
   register('openWaitBudget', async () => {
     await vscode.commands.executeCommand('workbench.action.openSettings', '@id:rateLimitProxy.waitBudgetSeconds');
   });
   register('configure', async () => {
     if (!usableDesktop()) throw new SetupError('Use a trusted local desktop VS Code workspace.');
-    await configure(context);
+    await configure(context, store);
   });
   register('start', async () => {
     const alreadyRunning = !!running;
@@ -336,22 +506,39 @@ export function activate(context: vscode.ExtensionContext): void {
       inform('No proxy is running in this window. To cancel a retry, run this command in the window running the proxy.');
       return;
     }
-    const count = running.proxy.cancelPendingRetries();
+    const selected = await select(running.endpoints, 'Cancel Pending Retries · Choose endpoint');
+    if (!selected) return;
+    const count = running.proxy.cancelPendingRetries(selected.id);
     const message = count
       ? `Cancelled ${count} pending proxy ${count === 1 ? 'retry' : 'retries'}.`
       : 'No proxy retries are waiting.';
     inform(message);
   });
   register('copyEndpoint', async () => {
-    const url = running?.proxy.endpoint ?? `http://${loopback}:${configuredPort()}${route}`;
+    if (!usableDesktop()) throw new SetupError('Use a trusted local desktop VS Code workspace.');
+    let id: string | undefined;
+    if (running) {
+      const selected = await select(running.endpoints, 'Copy Local Endpoint');
+      if (!selected) return;
+      id = selected.id;
+    } else {
+      const names = [...(await store.list()).keys()];
+      if (userSetting('upstreamUrl') || !names.length) names.unshift('default');
+      const name = names.length === 1 ? names[0] : await vscode.window.showQuickPick(names, { title: 'Copy Local Endpoint' });
+      if (!name) return;
+      id = name === 'default' ? undefined : name;
+    }
+    const url = localUrl(running?.port ?? configuredPort(), id);
     await vscode.env.clipboard.writeText(url);
-    void vscode.window.showInformationMessage('Copied the proxy’s local endpoint.');
+    void vscode.window.showInformationMessage(`Copied the proxy’s local endpoint for ${id ?? 'default'}.`);
   });
   register('copyKey', async () => {
     if (!usableDesktop()) throw new SetupError('Use a trusted local desktop VS Code workspace.');
     if (!running) throw new SetupError('Run Copy Local API Key in the window running the proxy. If the proxy is stopped, run Start first.');
-    await vscode.env.clipboard.writeText(running.localKey);
-    void vscode.window.showInformationMessage(`Copied the local key. Use it only in the proxy’s Custom Endpoint configuration.`);
+    const selected = await select(running.endpoints, 'Copy Local API Key');
+    if (!selected) return;
+    await vscode.env.clipboard.writeText(selected.localKey);
+    void vscode.window.showInformationMessage(`Copied the local key for ${nameOf(selected)}. Use it only in that endpoint’s Custom Endpoint configuration.`);
   });
   register('showOutput', async () => output.show());
 
