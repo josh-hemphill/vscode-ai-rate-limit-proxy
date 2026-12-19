@@ -54,7 +54,7 @@ async function setup(t, reply, options = {}) {
   t.after(() => proxy.stop());
   const send = (mode = 'xml', body = request, signal = AbortSignal.timeout(6000), headers = {}) =>
     fetch(proxy.endpoint.replace('/native/', '/' + mode + '/'), {
-      method: 'POST', signal, body: JSON.stringify(body),
+      method: 'POST', signal, body: Buffer.isBuffer(body) ? body : JSON.stringify(body),
       headers: { authorization: 'Bearer CANARY_LOCAL_' + mode, 'content-type': 'application/json', ...headers },
     });
   return { calls, trace, send, dir, proxy };
@@ -71,7 +71,7 @@ test('verified 429 → fragmented XML → one call → reverse history', async t
     assert.doesNotMatch(JSON.stringify(frame), /CANARY/);
     return worker(frame, signal);
   } });
-  const response = await send();
+  const response = await send('xml', request, undefined, { 'content-encoding': 'identity' });
   assert.equal(response.status, 200);
   const frames = (await response.text()).split('\n\n');
   assert.deepEqual(frames.slice(2), ['data: [DONE]', '']);
@@ -235,6 +235,10 @@ test('native disconnect after first event cannot trigger replay or conversion', 
 
 test('oversized worker output is killed before decoding and upload cap prevents dispatch', async t => {
   const { dir, send, calls } = await setup(t, res => res.end(), { limits: { bodyBytes: 1024 } });
+  const compressed = require('node:zlib').gzipSync(JSON.stringify(request));
+  const response = await send('xml', compressed, undefined, { 'content-encoding': 'gzip' });
+  assert.equal(response.status, 400);
+  assert.equal(calls.length, 0);
   const binary = join(dir, 'overflow');
   writeFileSync(binary, '#!/bin/sh\nexec /usr/bin/head -c 8388609 /dev/zero\n', { mode: 0o700 });
   await assert.rejects(worker({}, new AbortController().signal, binary), /XML conversion failed/);

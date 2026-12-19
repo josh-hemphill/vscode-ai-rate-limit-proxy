@@ -516,9 +516,12 @@ export async function startListener(
       }
       const affinity = target.sticky ? conversationHint(request.headers, body) : undefined;
       const adapter = target.id && options.adapters?.get(target.id);
+      if (adapter && (request.headers['content-encoding'] ?? 'identity').toLowerCase() !== 'identity') {
+        throw new ProxyFailure(400, 'Expected uncompressed request.');
+      }
       const prepared = adapter ? await adapter.prepare(body, beforeResponse) : undefined;
       if (prepared) {
-        if (request.headers['content-encoding'] || prepared.body.length > limits.bodyBytes) {
+        if (prepared.body.length > limits.bodyBytes) {
           throw new ProxyFailure(400, 'Unsupported adapted request.');
         }
         body = prepared.body;
@@ -615,7 +618,7 @@ export async function startListener(
           beforeResponse.throwIfAborted();
           if (prepared && upstream!.statusCode! >= 200 && upstream!.statusCode! < 300) {
             const source = upstream!;
-            if (source.statusCode !== 200 || source.headers['content-encoding']
+            if (source.statusCode !== 200 || (source.headers['content-encoding'] ?? 'identity').toLowerCase() !== 'identity'
                 || source.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'text/event-stream') {
               throw new ProxyFailure(502, 'Expected uncompressed event stream.');
             }
