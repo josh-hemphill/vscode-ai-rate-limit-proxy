@@ -5,18 +5,20 @@
   "license": "MIT",
   "repository": { "type": "git", "url": "https://github.com/josh-hemphill/vscode-ai-rate-limit-proxy.git" },
   "publisher": "jo-hemphill",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "private": true,
   "engines": { "vscode": "^1.148.0" },
   "extensionKind": ["ui"],
   "capabilities": { "untrustedWorkspaces": { "supported": false }, "virtualWorkspaces": { "supported": false } },
   "main": "./extension.cjs",
+  "imports": { "#gateway-jsonc": "jsonc-parser/lib/umd/impl/parser.js" },
   "contributes": {
     "commands": [
       { "command": "aiGateway.start", "title": "AI Gateway: Start" },
       { "command": "aiGateway.startWithBinding", "title": "AI Gateway: Start With Local Binding" },
       { "command": "aiGateway.stop", "title": "AI Gateway: Stop" },
       { "command": "aiGateway.copy", "title": "AI Gateway: Copy Connection Value" },
+      { "command": "aiGateway.refreshUrls", "title": "AI Gateway: Refresh Model URLs" },
       { "command": "aiGateway.inspect", "title": "AI Gateway: Inspect Requests" },
       { "command": "aiGateway.clear", "title": "AI Gateway: Clear Inspector" }
     ]

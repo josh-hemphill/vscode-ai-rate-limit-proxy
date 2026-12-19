@@ -14,7 +14,7 @@ test('desktop commands require trust and consent, expose bind and remove bind on
     return proxy;
   };
   const clipboard = [];
-  const errors = [];
+  const errors = [], info = [];
   let selections, consent, prompts = 0;
   const api = {
     workspace: { isTrusted: false }, UIKind: { Desktop: 1 }, ViewColumn: { Beside: 2 },
@@ -31,6 +31,7 @@ test('desktop commands require trust and consent, expose bind and remove bind on
         prompts++;
         return Array.isArray(consent) ? consent.shift() : consent;
       },
+      showInformationMessage: message => info.push(message),
       showErrorMessage: message => errors.push(message),
       showOpenDialog: () => [{ scheme: 'file', fsPath: '/unused' }],
       createWebviewPanel: () => ({ webview: {}, onDidDispose() {}, dispose() {}, reveal() {} }),
@@ -114,4 +115,24 @@ test('desktop commands require trust and consent, expose bind and remove bind on
   assert.equal(inputs.length, 0);
   assert.doesNotMatch(JSON.stringify(errors), /CANARY/);
   assert.equal(errors.length, 2);
+  const model = JSON.stringify([{ name: 'AI Gateway (bind)', vendor: 'customendpoint',
+    apiType: 'chat-completions', apiKey: '${input:chat.lm.secret.CANARY}',
+    models: [{ id: 'sample', url: 'http://127.0.0.1:1/profiles/bind/v1/chat/completions' }] }]);
+  const replacements = [];
+  api.Range = class {};
+  api.window.activeTextEditor = {
+    document: { uri: {scheme:'file', fsPath:'/tmp/chatLanguageModels.json'}, version:1,
+      getText: () => model, positionAt: offset => offset },
+    async edit(callback) { callback({ replace: (_, value) => replacements.push(JSON.parse(value)) }); return true; },
+  };
+  consent = 'Refresh URLs';
+  await run('copy');
+  await run('refreshUrls');
+  assert.deepEqual(replacements, [clipboard.at(-1)]);
+  assert.match(info.at(-1), /URLs updated/);
+  await run('stop');
+  await run('refreshUrls');
+  assert.match(info.at(-1), /Start Gateway first/);
+  assert.equal(replacements.length, 1);
+  assert.doesNotMatch(JSON.stringify({ errors, warnings, info }), /CANARY/);
 });

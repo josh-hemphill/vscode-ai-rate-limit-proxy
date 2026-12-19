@@ -1,6 +1,6 @@
 # AI Gateway development preview
 
-This separate Linux x64 preview shares the TypeScript transport with AI Rate Limit Proxy. It has its own extension ID and commands. The original proxy and CLI still run without a worker. Gateway leaves editor settings and model files alone.
+This separate Linux x64 preview shares the TypeScript transport with AI Rate Limit Proxy. It has its own extension ID and commands. The original proxy and CLI still run without a worker. Gateway never changes editor settings. Refreshing model URLs requires explicit approval.
 
 ## Install the local preview
 
@@ -30,6 +30,16 @@ The packaging command builds the transport and locked release worker, verifies t
 2. Use **AI Gateway: Copy Connection Value** to copy each profile's URL and local bearer key separately into a temporary Custom Endpoint. Clipboard history can retain the key. Use only the local key in the editor. The listener uses a random 127.0.0.1 port and session-only credentials. Requests with an Origin header are refused. No secrets are imported or persisted by Gateway.
 3. Open **AI Gateway: Inspect Requests**. The script-free view shows the latest 100 requests in memory, including numeric ID, mode, key slot, affinity, attempt count, verified retry, HTTP status, elapsed milliseconds at last event and outcome. **AI Gateway: Clear Inspector** or closing the panel clears those rows. No prompts, provider URLs, free-form errors or credentials are logged.
 4. To roll back, reselect the original provider, remove the temporary endpoints and run **AI Gateway: Stop** or close the VS Code window. Starting again creates new local keys and URLs.
+
+## Refresh model URLs after restart
+
+Each start creates a new port and new local keys. For repeated use, set up one dedicated **Custom Endpoint** per profile through **Chat: Manage Language Models**. Choose Chat Completions and give the groups the exact names `AI Gateway (native)`, `AI Gateway (xml)` and optionally `AI Gateway (bind)`. Use **Copy Connection Value** for the initial URL and local key. Use a separate VS Code secret input for each group. Never put a provider key in a Gateway group.
+
+1. After restarting Gateway, open your profile’s local `chatLanguageModels.json` in the active editor. Check the file yourself. The command checks its filename, not which VS Code profile owns it.
+2. Run **AI Gateway: Refresh Model URLs**. Review the count and destination URLs before confirming. This updates existing model URLs in matching active groups in one undoable editor edit. It does not create providers, resolve secrets or explicitly save. Auto Save may write the file. Review the result and save, or use Undo to revert.
+3. Update each group's key through Manage Language Models using the matching **local** key for this session. Refreshing URLs alone does not renew credentials.
+
+The command accepts a JSONC provider array with comments and trailing commas. Each matching group must use `vendor: customendpoint`, `apiType: chat-completions`, a unique `${input:chat.lm.secret.<id>}` reference and a nonempty models list. Each model needs a string ID and an existing URL like `http://127.0.0.1:12345/profiles/xml/v1/chat/completions` matching its group. One invalid active group blocks the entire edit. Other groups, inactive profiles, token limits and formatting stay intact. For manual setup or recovery, copy the new URL and key separately as described above.
 
 ## Optional sticky failover
 

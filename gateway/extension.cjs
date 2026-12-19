@@ -112,6 +112,14 @@ exports.activate = context => {
     await vscode.env.clipboard.writeText(choice.endsWith('URL')
       ? new URL(session.proxy.endpoint).origin + pathFor(profile.id) : profile.localKey);
   });
+  register('refreshUrls', async () => {
+    if (!session) return vscode.window.showInformationMessage('Start Gateway first.');
+    const active = session;
+    const origin = new URL(active.proxy.endpoint).origin;
+    const routes = new Map(active.profiles.map(({ id }) => [id, origin + pathFor(id)]));
+    await require('./models.cjs').refreshUrls(vscode, routes, () => !disposed && session === active &&
+      vscode.workspace.isTrusted && !vscode.env.remoteName && vscode.env.uiKind === vscode.UIKind.Desktop);
+  });
   register('stop', stop);
   register('inspect', inspect);
   register('clear', () => trace.clear());
