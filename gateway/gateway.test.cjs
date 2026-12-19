@@ -97,6 +97,13 @@ test('verified 429 → fragmented XML → one call → reverse history', async t
   const [row] = trace.snapshot();
   assert.deepEqual([row.mode,row.attempts,row.retry,row.status,row.state,row.done], ['XML',2,'Verified 429',200,'Complete',true]);
   assert.ok(row.elapsed >= 1000);
+  const [first, second] = row.history;
+  assert.deepEqual(row.history.map(a => [a.slot, a.status]), [[1,429],[1,200]]);
+  assert.ok(first.at <= first.verifiedAt && first.verifiedAt <= second.at && second.at <= row.elapsed);
+  assert.ok(first.cooldown > 0 && first.cooldown <= 1000);
+  assert.ok(second.at - first.verifiedAt >= first.cooldown - 20);
+  assert.ok(render([row]).includes('(' + (second.at - first.verifiedAt) + ' ms after 429)'));
+  assert.match(render([row]), /Same-key retry · Slot 1/);
   assert.equal(row.previousSlot, undefined);
   assert.doesNotMatch(render([row]), /→/);
   assert.doesNotMatch(JSON.stringify(row) + render([row]), /CANARY/);
@@ -437,6 +444,8 @@ test('sticky hint overrides opener, moves after verified 429 and stays on the ne
   const rows = trace.snapshot();
   assert.deepEqual([rows[3].previousSlot, rows[3].slot, rows[3].attempts], [1, 2, 2]);
   assert.match(render(rows), /1 → 2/);
+  assert.deepEqual(rows[3].history.map(a => [a.slot, a.status]), [[1,429],[2,200]]);
+  assert.match(render(rows), /Failover · Slot 2/);
   assert.doesNotMatch(JSON.stringify(rows) + render(rows), /CANARY/);
 });
 
@@ -478,4 +487,70 @@ test('pool preserves unknown, terminal and second verified 429s without a hint',
   assert.deepEqual([row.previousSlot, row.slot, row.status, row.attempts], [1, 2, 429, 2]);
   assert.match(render([row]), /1 → 2/);
   assert.match(render([row]), /No hint/);
+  assert.deepEqual(row.history.map(a => [a.slot, a.status, Math.round(a.cooldown / 1000)]), [[1,429,3],[2,429,4]]);
+  assert.equal(render([row]).match(/Verified 429/g).length, 2);
+  for (const other of trace.snapshot().slice(1)) {
+    assert.equal(other.history.length, 1);
+    assert.equal(other.history[0].status, 429);
+    assert.doesNotMatch(render([other]), /Verified|Failover|Same-key/);
+  }
+});
+
+test('verified rejection outside budget and subsequent local 429 do not imply replay', async t => {
+  const { send, calls, trace } = await setup(t, res => {
+    res.writeHead(429, { 'retry-after': '3600', 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { code: 'busy' } }));
+  }, { limits: { budgetMs: 6000 } });
+  for (let i = 0; i < 2; i++) {
+    const response = await send();
+    assert.equal(response.status, 429);
+    await response.text();
+  }
+  assert.equal(calls.length, 1);
+  const [local, remote] = trace.snapshot();
+  assert.deepEqual([local.attempts, local.state, local.history], [0, 'Rejected', []]);
+  assert.deepEqual([remote.attempts, remote.state, remote.history.length], [1, 'Rate limited', 1]);
+  assert.match(render([remote]), /Verified 429 · Cooldown/);
+  assert.doesNotMatch(render([local, remote]), /Same-key|Failover|CANARY/);
+});
+
+test('inspector isolates pending, cancelled and locally failed attempts', () => {
+  const trace = inspector();
+  const emit = (requestId, kind, data) => trace.onEvent({ requestId, kind, ...data, detail: 'CANARY' });
+  for (const id of [1,2]) {
+    emit(id, 'accepted');
+    trace.onAttempt(id, id);
+  }
+  const before = trace.snapshot();
+  emit(1, 'cooldown', { waitMs: Infinity });
+  emit(2, 'response', { source: 'local', status: 502 });
+  assert.equal(before[1].history[0].status, undefined);
+  const pending = trace.snapshot();
+  assert.match(render(pending), /Cooldown Unbounded/);
+  assert.equal(pending[1].status, undefined);
+  pending[1].history[0].slot = 99;
+  emit(1, 'cancelled');
+  trace.onFinish(1);
+  trace.onAttempt(1, 2);
+  emit(1, 'response', { source: 'local', status: 400 });
+  const [failed, cancelled] = trace.snapshot();
+  assert.deepEqual([failed.status, failed.history[0].status, failed.history[0].slot], [502, undefined, 2]);
+  assert.deepEqual([cancelled.state, cancelled.attempts, cancelled.history[0].slot], ['Cancelled', 1, 1]);
+  assert.doesNotMatch(JSON.stringify([failed,cancelled]) + render([failed,cancelled]), /CANARY|Failover|Same-key/);
+});
+
+test('an unverified second 429 preserves only the first slot’s verified cooldown', async t => {
+  const { send, trace, calls } = await setup(t, (res, i) =>
+    reject(res, i === 1 ? 'busy' : 'unknown'), { pool: true });
+  const response = await send('native', {});
+  assert.equal(response.status, 429);
+  assert.deepEqual(await response.json(), { error: { code: 'unknown' } });
+  assert.equal(calls.length, 2);
+  const [row] = trace.snapshot();
+  assert.deepEqual(row.history.map(a => [a.slot, a.status]), [[1,429],[2,429]]);
+  assert.ok(row.history[0].cooldown > 0);
+  assert.equal(row.history[1].cooldown, undefined);
+  const html = render([row]);
+  assert.equal(html.match(/Verified 429/g).length, 1);
+  assert.match(html, /Start · Slot 1 .*Verified 429 .*\nFailover · Slot 2 .*HTTP 429/);
 });

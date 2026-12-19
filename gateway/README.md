@@ -28,8 +28,14 @@ The packaging command builds the transport and locked release worker, verifies t
 
 1. In the VS Code window, run **AI Gateway: Start**. For native and then XML, enter a full HTTPS chat completions URL without query or embedded credentials, a bearer key, an optional second key and optionally a verified transient error code. Use distinct keys for the same URL. Leave the code blank unless the provider guarantees the error rejects generation before processing. Replay requires a matching error code or type and valid Retry-After. Both attempts use identical transformed bytes. Leave the second key blank to keep both attempts on the same key. A second rejection ends the request.
 2. Use **AI Gateway: Copy Connection Value** to copy each profile's URL and local bearer key separately into a temporary Custom Endpoint. Clipboard history can retain the key. Use only the local key in the editor. The listener uses a random 127.0.0.1 port and session-only credentials. Requests with an Origin header are refused. No secrets are imported or persisted by Gateway.
-3. Open **AI Gateway: Inspect Requests**. The script-free view shows the latest 100 requests in memory, including numeric ID, mode, key slot, affinity, attempt count, verified retry, HTTP status, elapsed milliseconds at last event and outcome. **AI Gateway: Clear Inspector** or closing the panel clears those rows. No prompts, provider URLs, free-form errors or credentials are logged.
+3. Open **AI Gateway: Inspect Requests**. The script-free view shows the latest 100 requests in memory, including numeric ID, mode, key slot, affinity, attempt count, attempt history, HTTP status, elapsed milliseconds at last event and outcome. **AI Gateway: Clear Inspector** or closing the panel clears those rows. No prompts, provider URLs, free-form errors or credentials are logged.
 4. To roll back, reselect the original provider, remove the temporary endpoints and run **AI Gateway: Stop** or close the VS Code window. Starting again creates new local keys and URLs.
+
+## Read the attempt history
+
+Each line shows an actual dispatch, its key slot and start time relative to request admission. **Verified 429** records that slot’s cooldown, rounded to milliseconds at detection. **Unbounded** means the delay exceeded the supported time range. A cooldown alone does not mean a retry occurred. A second line identifies **Same-key retry** or **Failover** and the measured interval from verification to dispatch, including queue time. Failover can happen before the first slot recovers.
+
+Attempt lines show only upstream statuses reported by the transport. A missing status can mean an in-flight attempt or a failure before a response was forwarded. The separate HTTP column shows the response reported to the client, including local errors. A local rejection before dispatch has zero attempts. The ms column stops at the last event. Clearing the inspector does not cancel requests or reset cooldowns.
 
 ## Refresh model URLs after restart
 
