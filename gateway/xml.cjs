@@ -71,6 +71,15 @@ function history(messages, names) {
   });
 }
 
+function editorStream(model, text, call) {
+  const chunk = (delta, finish_reason) => 'data: ' + JSON.stringify({
+    object: 'chat.completion.chunk', model, choices: [{ index: 0, delta, finish_reason }],
+  }) + '\n\n';
+  const delta = call ? { tool_calls: [call] } : { content: text };
+  return Buffer.from(chunk({ role: 'assistant', ...delta }, null)
+    + chunk({}, call ? 'tool_calls' : 'stop') + 'data: [DONE]\n\n');
+}
+
 function xmlAdapter(run = worker) {
   return {
     async prepare(bytes) {
@@ -90,14 +99,9 @@ function xmlAdapter(run = worker) {
       return { body, async convert(bytes, signal) {
         const text = completion(bytes);
         const call = text.includes('<') ? await run({ text, names }, signal) : undefined;
-        const chunk = (delta, finish_reason) => 'data: ' + JSON.stringify({
-          object: 'chat.completion.chunk', model: rest.model, choices: [{ index: 0, delta, finish_reason }],
-        }) + '\n\n';
-        const delta = call ? { tool_calls: [call] } : { content: text };
-        return Buffer.from(chunk({ role: 'assistant', ...delta }, null)
-          + chunk({}, call ? 'tool_calls' : 'stop') + 'data: [DONE]\n\n');
+        return editorStream(rest.model, text, call);
       } };
     },
   };
 }
-module.exports = { xmlAdapter, worker, maxFrame };
+module.exports = { xmlAdapter, worker, maxFrame, completion, editorStream };

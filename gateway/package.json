@@ -11,6 +11,7 @@
   "contributes": {
     "commands": [
       { "command": "aiGateway.start", "title": "AI Gateway: Start" },
+      { "command": "aiGateway.startWithBinding", "title": "AI Gateway: Start With Local Binding" },
       { "command": "aiGateway.stop", "title": "AI Gateway: Stop" },
       { "command": "aiGateway.copy", "title": "AI Gateway: Copy Connection Value" },
       { "command": "aiGateway.inspect", "title": "AI Gateway: Inspect Requests" },

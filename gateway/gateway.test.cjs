@@ -46,7 +46,7 @@ async function setup(t, reply, options = {}) {
   upstream.listen(0, '127.0.0.1');
   await once(upstream, 'listening');
   t.after(() => { upstream.close(); upstream.closeAllConnections(); });
-  const profiles = ['native', 'xml'].map(id => ({ id, auth: 'bearer', localKey: 'CANARY_LOCAL_' + id,
+  const profiles = (options.binder ? ['native', 'xml', 'bind'] : ['native', 'xml']).map(id => ({ id, auth: 'bearer', localKey: 'CANARY_LOCAL_' + id,
     keys: ['CANARY_REMOTE_' + id], upstream: 'https://127.0.0.1:' + upstream.address().port + '/CANARY_URL',
     retry: { transientCodes: ['busy'], terminalCodes: [], jsonSecondsPath: [] } }));
   const trace = inspector();
@@ -245,3 +245,159 @@ test('oversized worker output is killed before decoding and upload cap prevents 
   assert.equal((await send('xml', { ...request, extra: 'z'.repeat(1024) })).status, 413);
   assert.equal(calls.length, 0);
 });
+
+const bindRequest = {
+  ...request, messages: [{ role: 'user', content: 'Read sample.txt' }],
+  tools: [{ type: 'function', function: { name: 'read_file', description: 'SCHEMA_CANARY',
+    parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }],
+};
+const plan = 'PLAN: PRIVATE_CANARY read sample.txt';
+const bound = { name: 'read_file', arguments: { path: 'sample.txt' } };
+
+function readCall(text) {
+  const frames = text.split('\n\n');
+  assert.deepEqual(frames.slice(2), ['data: [DONE]', '']);
+  const [start, finish] = frames.slice(0, 2).map(frame => JSON.parse(frame.slice(6)).choices[0]);
+  assert.equal(start.delta.tool_calls.length, 1);
+  assert.equal(start.delta.content, undefined);
+  assert.equal(finish.finish_reason, 'tool_calls');
+  assert.deepEqual(finish.delta, {});
+  const [call] = start.delta.tool_calls;
+  assert.match(call.id, /^call_[a-f0-9-]+$/);
+  assert.equal(call.type, 'function');
+  assert.equal(call.function.name, bound.name);
+  assert.deepEqual(JSON.parse(call.function.arguments), bound.arguments);
+  return call;
+}
+
+test('bind after confirmed retry, then forward only prose history and return an explicit final', async t => {
+  let rejectedAt, upstreamResponse;
+  const binds = [];
+  const binder = { drain() {}, async run(payload) {
+    assert.equal(upstreamResponse.writableEnded, true);
+    binds.push(payload);
+    return bound;
+  } };
+  const { send, calls, trace } = await setup(t, (res, i) => {
+    if (i === 1) { rejectedAt = performance.now(); return reject(res, 'busy'); }
+    if (i === 2) upstreamResponse = res;
+    stream(res, i === 2 ? plan : 'FINAL: Finished');
+  }, { binder });
+  const response = await send('bind', bindRequest);
+  assert.equal(response.status, 200);
+  const text = await response.text();
+  const call = readCall(text);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0].body, calls[1].body);
+  const elapsed = calls[1].time - rejectedAt;
+  assert.ok(elapsed >= 1000);
+  assert.equal(binds.length, 1);
+  assert.match(binds[0].messages[1].content, /PRIVATE_CANARY/);
+  assert.doesNotMatch(JSON.stringify(binds), /CANARY_REMOTE|CANARY_LOCAL/);
+  assert.equal(trace.snapshot()[0].mode, 'Bind');
+  assert.equal(trace.snapshot()[0].attempts, 2);
+  t.diagnostic('429 → retry after ' + elapsed + ' ms → upstream finish → one bind → one call');
+  const messages = [...bindRequest.messages, { role: 'assistant', tool_calls: [call] },
+    { role: 'tool', tool_call_id: call.id, content: 'result text' }];
+  const final = await (await send('bind', { ...bindRequest, messages })).text();
+  assert.match(final, /"content":"Finished"/);
+  assert.match(final, /"finish_reason":"stop"/);
+  assert.doesNotMatch(final, /tool_calls/);
+  assert.equal(binds.length, 1);
+  assert.equal(calls.length, 3);
+  for (const attempt of calls) {
+    assert.equal(attempt.auth, 'Bearer CANARY_REMOTE_bind');
+    assert.doesNotMatch(attempt.body.toString(), /tool_choice|tools|tool_calls|read_file|SCHEMA_CANARY|call_|arguments/);
+  }
+  assert.equal(JSON.parse(calls[2].body).messages.at(-1).content, 'Action result: result text');
+  assert.doesNotMatch(text + final + JSON.stringify(trace.snapshot()) + render(trace.snapshot()), /CANARY/);
+});
+
+test('bind denies missing/foreign keys, rejects unsupported schema and preserves terminal 429', async t => {
+  let binds = 0;
+  const binder = { drain() {}, run() { binds++; } };
+  const { send, calls } = await setup(t, res => reject(res, 'insufficient_quota'), { binder });
+  for (const authorization of ['', 'Bearer CANARY_LOCAL_native']) {
+    assert.equal((await send('bind', bindRequest, undefined, { authorization })).status, 401);
+  }
+  assert.equal((await send('bind', request)).status, 502);
+  assert.equal(calls.length, 0);
+  const response = await send('bind', bindRequest);
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get('retry-after'), '1');
+  assert.equal(calls.length, 1);
+  assert.equal(binds, 0);
+});
+
+test('bind fails closed on missing marker, ambiguous prose, unknown tool, wrong arguments and unavailable model', async t => {
+  let binds = 0;
+  const binder = { drain() {}, run() {
+    if (++binds === 1) return { ...bound, name: 'unlisted' };
+    if (binds === 2) return { ...bound, arguments: { path: 123 } };
+    throw new Error('PRIVATE_CANARY');
+  } };
+  const { send, calls, trace } = await setup(t, (res, i) => {
+    stream(res, i === 2 ? 'FINAL: PLAN: PRIVATE_CANARY' : plan, i === 1 ? '' : done);
+  }, { binder });
+  for (let i = 1; i <= 5; i++) {
+    const response = await send('bind', bindRequest);
+    assert.equal(response.status, 502);
+    assert.doesNotMatch(await response.text(), /CANARY|tool_calls|data:/);
+    assert.equal(calls.length, i);
+    assert.equal(binds, Math.max(0, i - 2));
+  }
+  assert.doesNotMatch(render(trace.snapshot()), /CANARY/);
+  const native = await send('native');
+  assert.equal(native.status, 200);
+  assert.match(await native.text(), /\[DONE\]/);
+  assert.equal(binds, 3);
+});
+
+test('client cancellation reaches binder without replay', async t => {
+  let signal, binds = 0;
+  const binder = { drain() {}, async run(payload, current) {
+    binds++;
+    signal = current;
+    await sleep(3000, undefined, { signal });
+  } };
+  const { send, calls, trace } = await setup(t, res => stream(res, plan), { binder });
+  const controller = new AbortController();
+  const result = send('bind', bindRequest, controller.signal);
+  await until(() => signal);
+  controller.abort();
+  await assert.rejects(result, { name: 'AbortError' });
+  await until(() => signal.aborted && trace.snapshot()[0].state === 'Cancelled');
+  assert.equal(calls.length, 1);
+  assert.equal(binds, 1);
+});
+
+test('local runtime rejects wrong digest and oversized Unix socket output', async t => {
+  const { localBinder, exchange } = require('./llama.cjs');
+  const dir = mkdtempSync(join(tmpdir(), 'bind-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'fake.gguf');
+  writeFileSync(file, 'invalid');
+  const signal = AbortSignal.timeout(5000);
+  await assert.rejects(localBinder(file, file).run({}, signal), /Local binder unavailable/);
+  const socket = join(dir, 'test.sock');
+  const server = http.createServer((req, res) => res.end(JSON.stringify('a'.repeat(256 * 1024))));
+  server.listen(socket);
+  await once(server, 'listening');
+  t.after(() => server.close());
+  await assert.rejects(exchange(socket, signal, {}), /Local binder unavailable/);
+});
+
+if (process.env.GATEWAY_OFFLINE_SMOKE === '1') {
+  test('offline real llama binds a synthetic plan through the listener', { timeout: 75000 }, async t => {
+    const { localBinder } = require('./llama.cjs');
+    const binder = localBinder(process.env.GATEWAY_ARCHIVE, process.env.GATEWAY_MODEL);
+    const { send, calls, proxy } = await setup(t, res =>
+      stream(res, 'PLAN: Read the file sample.txt using read_file with path sample.txt'), { binder });
+    const response = await send('bind', bindRequest, AbortSignal.timeout(70000));
+    assert.equal(response.status, 200);
+    readCall(await response.text());
+    assert.equal(calls.length, 1);
+    await proxy.stop();
+    t.diagnostic('One HTTPS plan → offline llama → read_file(sample.txt) → DONE, listener and binder stopped');
+  });
+}
