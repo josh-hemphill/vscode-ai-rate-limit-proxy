@@ -418,7 +418,13 @@ test('sticky hint overrides opener, moves after verified 429 and stays on the ne
     const body = { ...request, messages: [{ role: 'user', content: 'CANARY_' + content }] };
     assert.match(await (await send('native', body, undefined, headers)).text(), /DONE/);
     // Let the first key recover so sticking to slot two cannot be explained by cooldown.
-    if (content === 'three') await sleep(1100);
+    if (content === 'three') {
+      const finished = performance.now();
+      await sleep(1100);
+      const elapsed = performance.now() - finished;
+      assert.ok(elapsed >= 1000);
+      t.diagnostic('After failover response, waited ' + elapsed + ' ms before same-chat turn (1000 ms cooldown)');
+    }
   }
   assert.match(await (await send('native', request, undefined, {
     'x-rate-limit-proxy-conversation-id': 'CANARY_OTHER',

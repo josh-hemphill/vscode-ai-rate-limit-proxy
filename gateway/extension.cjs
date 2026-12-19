@@ -83,7 +83,7 @@ exports.activate = context => {
       if (second) {
         const consent = await vscode.window.showWarningMessage(
           id + ' · Both keys can receive conversations at ' + url.origin +
-          '. A verified 429 may retry immediately on the other key. Use only authorized keys with equivalent access and separate quotas, never to bypass shared limits.',
+          '. Only if you configure a verified 429 code may Gateway retry the same request immediately on the other key. Use only authorized keys with equivalent access and separate quotas, never to bypass shared limits.',
           { modal: true }, 'Enable sticky failover');
         if (consent !== 'Enable sticky failover') return;
       }

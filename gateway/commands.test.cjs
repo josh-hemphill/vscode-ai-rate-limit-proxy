@@ -80,7 +80,7 @@ test('desktop commands require trust and consent, expose bind and remove bind on
   inputs.push('https://example.test/', 'CANARY_A', 'CANARY_B');
   await run('start');
   assert.equal(prompts, 3);
-  assert.match(warnings[2].message, /Both keys.*retry immediately on the other key/);
+  assert.match(warnings[2].message, /Both keys.*Only if you configure a verified 429 code.*retry the same request immediately on the other key/);
   assert.doesNotMatch(JSON.stringify(warnings), /CANARY/);
   assert.equal(masked.length, 12);
   assert.equal(starts.length, 2);
