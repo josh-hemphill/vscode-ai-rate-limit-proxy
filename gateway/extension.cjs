@@ -89,7 +89,7 @@ exports.activate = context => {
       }
       const code = await vscode.window.showInputBox({ prompt: id + ' · Verified pre-generation 429 code (blank disables replay)' });
       if (code === undefined) return;
-      profiles.push({ id, upstream, keys: second ? [key, second] : [key], strategy: 'sticky', allowKeyFailover: !!second,
+      profiles.push({ id, upstream, keys: second ? [key, second] : [key], strategy: 'sticky', allowKeyFailover: !!second && !!code.trim(),
         localKey: randomBytes(32).toString('hex'), auth: 'bearer',
         retry: { transientCodes: code.trim() ? [code.trim()] : [], terminalCodes: [], jsonSecondsPath: [],
           trustHeaderOnly429: false, trustJsonSeconds429: false } });

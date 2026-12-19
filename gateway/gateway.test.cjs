@@ -97,6 +97,8 @@ test('verified 429 → fragmented XML → one call → reverse history', async t
   const [row] = trace.snapshot();
   assert.deepEqual([row.mode,row.attempts,row.retry,row.status,row.state,row.done], ['XML',2,'Verified 429',200,'Complete',true]);
   assert.ok(row.elapsed >= 1000);
+  assert.equal(row.previousSlot, undefined);
+  assert.doesNotMatch(render([row]), /→/);
   assert.doesNotMatch(JSON.stringify(row) + render([row]), /CANARY/);
   const messages = [...request.messages, { role: 'assistant', tool_calls: [call] },
     { role: 'tool', tool_call_id: call.id, content: 'result' }];

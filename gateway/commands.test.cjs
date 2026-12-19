@@ -26,7 +26,11 @@ test('desktop commands require trust and consent, expose bind and remove bind on
         return inputs.shift();
       },
       showQuickPick: items => { selections = items; return items.at(-2); },
-      showWarningMessage: message => { warnings.push(message); prompts++; return consent; },
+      showWarningMessage: (message, options) => {
+        warnings.push({ message, modal: options.modal });
+        prompts++;
+        return Array.isArray(consent) ? consent.shift() : consent;
+      },
       showErrorMessage: message => errors.push(message),
       showOpenDialog: () => [{ scheme: 'file', fsPath: '/unused' }],
       createWebviewPanel: () => ({ webview: {}, onDidDispose() {}, dispose() {}, reveal() {} }),
@@ -76,7 +80,7 @@ test('desktop commands require trust and consent, expose bind and remove bind on
   inputs.push('https://example.test/', 'CANARY_A', 'CANARY_B');
   await run('start');
   assert.equal(prompts, 3);
-  assert.match(warnings[2], /Both keys.*retry immediately on the other key/);
+  assert.match(warnings[2].message, /Both keys.*retry immediately on the other key/);
   assert.doesNotMatch(JSON.stringify(warnings), /CANARY/);
   assert.equal(masked.length, 12);
   assert.equal(starts.length, 2);
@@ -89,6 +93,23 @@ test('desktop commands require trust and consent, expose bind and remove bind on
   assert.equal(starts.length, 3);
   assert.deepEqual(starts[2].map(p => [p.keys, p.allowKeyFailover, p.strategy]), [
     [['CANARY_A', 'CANARY_B'], true, 'sticky'], [['CANARY_XML'], false, 'sticky'],
+  ]);
+  await run('stop');
+  inputs.push('https://example.test/', 'CANARY_A', undefined, 'unused');
+  await run('start');
+  assert.deepEqual(inputs.splice(0), ['unused']);
+  assert.equal(starts.length, 3);
+  consent = ['Enable binding', 'Enable sticky failover', 'Enable sticky failover'];
+  inputs.push('https://example.test/', 'CANARY_A', '', '',
+    'https://example.test/', 'CANARY_XML', 'CANARY_XML2', '',
+    'https://example.test/', 'CANARY_BIND', 'CANARY_BIND2', 'busy');
+  await run('startWithBinding');
+  assert.deepEqual(consent, []);
+  assert.ok(warnings.every(w => w.modal === true));
+  assert.deepEqual(starts[3].map(p => [p.id, p.keys, p.allowKeyFailover]), [
+    ['native', ['CANARY_A'], false],
+    ['xml', ['CANARY_XML', 'CANARY_XML2'], false],
+    ['bind', ['CANARY_BIND', 'CANARY_BIND2'], true],
   ]);
   assert.equal(inputs.length, 0);
   assert.doesNotMatch(JSON.stringify(errors), /CANARY/);
