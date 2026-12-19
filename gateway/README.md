@@ -31,6 +31,37 @@ The XML profile buffers through a final stop chunk, [DONE] and HTTP completion. 
 <tool_use> name="read_file" id="call_1">{"path":"sample.txt"}</tool_use>
 ```
 
-IDs and names allow 1–64 ASCII letters, digits, underscores or hyphens. Arguments must be a JSON object without literal less-than signs. Plain answers cannot contain a less-than sign. Mixed prose and markup, parallel calls, provider-native calls, usage-only events and incomplete streams are unsupported. Unsupported exchanges may return a generic 502. No automatic fallback, tool execution, binding or model-file sync is included.
+IDs and names allow 1–64 ASCII letters, digits, underscores or hyphens. Arguments must be a JSON object without literal less-than signs. Plain answers cannot contain a less-than sign. Mixed prose and markup, parallel calls, provider-native calls, usage-only events and incomplete streams are unsupported. Unsupported exchanges may return a generic 502. No automatic fallback, tool execution or model-file sync is included.
 
 The listener admits eight requests per profile and 16 total. Uploads, adapted bodies, buffered XML SSE and converted responses are limited to 8 MiB each. The XML route uses the existing 80-second response budget including conversion. Each markup response starts one child with an empty environment, one EOF-framed input and output capped at 8 MiB each and a three-second kill timeout. Client disconnect or shutdown aborts pending work. No worker is started for native, plain text or rejected requests.
+
+## Optional local binding on Linux x64
+
+**Start** still enables only native and XML. To add the bind profile, stop the current session and run **AI Gateway: Start With Local Binding** in a trusted local desktop window. Use a machine with enough RAM for a trusted instruction-tuned GGUF model and a writable, executable temporary filesystem. The CPU runtime needs GNU tar at /usr/bin/tar and gzip. Download the pinned [llama.cpp b9283 Ubuntu x64 archive](https://github.com/ggml-org/llama.cpp/releases/download/b9283/llama-b9283-bin-ubuntu-x64.tar.gz) and keep it compressed. Gateway checks its SHA-256 against the Sidecar 0.1.2 Linux CPU pin before extraction. You are responsible for the model's provenance and license.
+
+1. Confirm the disclosure, select the archive and GGUF file, then configure native, XML and bind. Each profile gets its own local key. Use distinct upstream credentials when reusing a provider URL.
+2. Copy the bind URL and local key to a temporary Custom Endpoint. Use a streaming Chat Completions provider that supports the format below. The inspector labels the route **Bind**.
+3. Review every proposed call before approving it. Gateway never runs a tool. To disable binding, stop Gateway, remove the temporary connection and run **Start** again. Replace any saved local URLs and keys with the new values.
+
+**Privacy boundary.** The remote provider receives the model name, a protocol instruction, conversation text and action results as prose. That text can itself contain sensitive information. Gateway adds no workspace files. Structured tool declarations, choices, call IDs and prior argument objects are omitted. The local model receives the generated plan and tool definitions. Incoming plans stay buffered and are never used as a fallback response. Explicit answers and validated arguments reach the editor and may repeat model inputs. This is not a content filter.
+
+The provider must return one complete text stream ending in a stop chunk and the exact `data: [DONE]` event. Start the text with `FINAL:` for an answer or `PLAN:` for one action. The latter starts a single constrained local inference after a successful upstream response. Only a matching function and validated arguments become an editor tool call. Send the resulting assistant call and its matching tool result together in the next request. A missing or ambiguous marker, unavailable model, concurrent inference or invalid call fails closed without another provider attempt.
+
+Use automatic tool choice, text messages and 1–16 named functions. Each parameters schema must declare an object with properties and a required array listing all fields (up to 16). Supported field types are string, boolean, number and safe integer, with optional descriptions. Names start with an ASCII letter and contain up to 64 ASCII letters, digits, underscores or hyphens. Nested schemas, optional arguments, parallel calls and additional constraints are unsupported. The following example defines one function.
+
+```json
+{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}
+```
+
+For isolation, each plan loads a fresh CPU server in offline mode on a private Unix socket and stops it after inference. Expect model loading latency. One inference per session is allowed at a time. The 60-second local timeout fits inside the remaining 80-second overall response budget. Local requests and replies each have a 256 KiB cap. The model has a 4096-token context and 512 output tokens. Client cancellation or Stop aborts inference and removes temporary runtime files.
+
+### Offline check
+
+The normal Gateway tests include a fake binder and require no weights. For a real local inference after building, run the following from the root with absolute paths. Use a model capable of following a simple instruction to read sample.txt. This test uses synthetic conversation data and a loopback HTTPS fixture. It never reads sample.txt.
+
+```sh
+GATEWAY_OFFLINE_SMOKE=1 \
+GATEWAY_ARCHIVE=/absolute/path/llama-b9283-bin-ubuntu-x64.tar.gz \
+GATEWAY_MODEL=/absolute/path/instruct.gguf \
+node --test --test-name-pattern='offline real llama' gateway/gateway.test.cjs
+```

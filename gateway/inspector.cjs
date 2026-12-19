@@ -18,7 +18,7 @@ function inspector(refresh = () => {}) {
     if (id > highestId && (kind === 'accepted' || (kind === 'response' && event.source === 'local'))) {
       highestId = id;
       if (rows.size === 100) rows.delete(rows.keys().next().value);
-      rows.set(id, { id, mode: event.profile === 'xml' ? 'XML' : event.profile === 'native' ? 'Native' : 'Unknown',
+      rows.set(id, { id, mode: event.profile === 'bind' ? 'Bind' : event.profile === 'xml' ? 'XML' : event.profile === 'native' ? 'Native' : 'Unknown',
         start: performance.now(), attempts: 0, state: 'Queued', done: false });
     }
     update(id, row => {
