@@ -21,7 +21,7 @@ exports.activate = context => {
       if (panel) panel.webview.html = render(trace.snapshot());
     }, 150);
   };
-  const trace = inspector(refresh);
+  let trace = inspector(refresh);
   function inspect() {
     if (panel) return panel.reveal();
     panel = vscode.window.createWebviewPanel('aiGateway.requests', 'Gateway requests',
@@ -59,7 +59,8 @@ exports.activate = context => {
           trustHeaderOnly429: false, trustJsonSeconds429: false } });
     }
     if (disposed) return;
-    trace.clear();
+    trace = inspector(refresh);
+    refresh();
     const proxy = await startGateway(profiles, trace);
     if (disposed) return proxy.stop();
     session = { proxy, profiles };

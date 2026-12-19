@@ -3,6 +3,9 @@
 // No raw events retained. One row per request, in admission order.
 function inspector(refresh = () => {}) {
   const rows = new Map();
+  // First events arrive synchronously in listener sequence order. Remember
+  // admission across clear/eviction so late failures cannot recreate old rows.
+  let highestId = 0;
   const update = (id, change) => {
     const row = rows.get(id);
     if (!row || row.done) return;
@@ -12,7 +15,8 @@ function inspector(refresh = () => {}) {
   };
   function onEvent(event) {
     const { requestId: id, kind } = event;
-    if (kind === 'accepted' || (kind === 'response' && event.source === 'local' && !rows.has(id))) {
+    if (id > highestId && (kind === 'accepted' || (kind === 'response' && event.source === 'local'))) {
+      highestId = id;
       if (rows.size === 100) rows.delete(rows.keys().next().value);
       rows.set(id, { id, mode: event.profile === 'xml' ? 'XML' : event.profile === 'native' ? 'Native' : 'Unknown',
         start: performance.now(), attempts: 0, state: 'Queued', done: false });

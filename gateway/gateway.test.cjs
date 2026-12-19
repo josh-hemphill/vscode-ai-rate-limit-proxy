@@ -113,10 +113,10 @@ for (const code of ['unknown', 'busy']) test('relay ' + code + ' 429 intact with
 
 test('fail closed on malformed, duplicate, unlisted, truncated and oversized output', async t => {
   const { send, calls } = await setup(t, (res, i) => {
-    const samples = [xml.slice(0, -1), xml + xml, xml.replace('read_file', 'write'), xml, 'a'.repeat(4096)];
-    stream(res, samples[i - 1], i === 4 ? '' : done);
+    const samples = [xml.slice(0, -1), xml + xml, xml.replace('read_file', 'write'), xml, 'a'.repeat(4096), xml];
+    stream(res, samples[i - 1], i === 4 ? '' : i === 6 ? ' ' + done : done);
   }, { limits: { bodyBytes: 2048 } });
-  for (let i = 1; i <= 5; i++) {
+  for (let i = 1; i <= 6; i++) {
     const response = await send();
     assert.equal(response.status, 502);
     assert.doesNotMatch(await response.text(), /tool_calls|data:|CANARY/);
@@ -200,14 +200,21 @@ test('inspector retains 100 rows, evicts oldest, clears and omits free text', ()
       profile: 'CANARY_URL', detail: '<script>CANARY_KEY</script>' });
     if (id === 100) assert.equal(trace.snapshot().length, 100);
   }
+  const late = requestId => trace.onEvent({ requestId, kind: 'response', source: 'local', status: 502 });
+  late(1);
   const rows = trace.snapshot();
   assert.equal(rows.length, 100);
   assert.equal(rows.at(-1).id, 2);
   assert.equal(rows[0].id, 101);
   assert.match(render(rows), /default-src 'none'/);
   assert.doesNotMatch(JSON.stringify(rows) + render(rows), /CANARY|<script/);
+  trace.onEvent({ requestId: 102, kind: 'accepted', profile: 'xml' });
+  trace.onAttempt(102, 1);
   trace.clear();
+  late(102);
   assert.deepEqual(trace.snapshot(), []);
+  late(103);
+  assert.equal(trace.snapshot()[0].id, 103);
 });
 
 test('native disconnect after first event cannot trigger replay or conversion', async t => {

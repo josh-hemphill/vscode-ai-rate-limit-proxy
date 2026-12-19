@@ -28,7 +28,7 @@ function worker(frame, signal, binary = join(__dirname, 'target/debug/gateway-xm
 
 function completion(bytes) {
   const frames = decode(bytes).replaceAll('\r\n', '\n').split('\n\n');
-  check(frames.pop() === '' && frames.pop()?.trim() === 'data: [DONE]');
+  check(frames.pop() === '' && frames.pop() === 'data: [DONE]');
   const parts = [];
   let stopped = false;
   for (const frame of frames) {
