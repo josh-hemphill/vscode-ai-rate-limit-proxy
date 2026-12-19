@@ -40,7 +40,7 @@ async function setup(t, reply, options = {}) {
   const upstream = https.createServer(tls, async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
-    calls.push({ time: performance.now(), body: Buffer.concat(chunks), auth: req.headers.authorization });
+    calls.push({ time: performance.now(), body: Buffer.concat(chunks), hint: req.headers['x-rate-limit-proxy-conversation-id'], auth: req.headers.authorization });
     reply(res, calls.length);
   });
   upstream.listen(0, '127.0.0.1');
@@ -49,6 +49,10 @@ async function setup(t, reply, options = {}) {
   const profiles = (options.binder ? ['native', 'xml', 'bind'] : ['native', 'xml']).map(id => ({ id, auth: 'bearer', localKey: 'CANARY_LOCAL_' + id,
     keys: ['CANARY_REMOTE_' + id], upstream: 'https://127.0.0.1:' + upstream.address().port + '/CANARY_URL',
     retry: { transientCodes: ['busy'], terminalCodes: [], jsonSecondsPath: [] } }));
+  if (options.pool) for (const profile of profiles) {
+    profile.keys.push('CANARY_SECOND_' + profile.id);
+    profile.allowKeyFailover = true;
+  }
   const trace = inspector();
   const proxy = await startGateway(profiles, trace, { ca: tls.cert, ...options });
   t.after(() => proxy.stop());
@@ -93,6 +97,8 @@ test('verified 429 → fragmented XML → one call → reverse history', async t
   const [row] = trace.snapshot();
   assert.deepEqual([row.mode,row.attempts,row.retry,row.status,row.state,row.done], ['XML',2,'Verified 429',200,'Complete',true]);
   assert.ok(row.elapsed >= 1000);
+  assert.equal(row.previousSlot, undefined);
+  assert.doesNotMatch(render([row]), /→/);
   assert.doesNotMatch(JSON.stringify(row) + render([row]), /CANARY/);
   const messages = [...request.messages, { role: 'assistant', tool_calls: [call] },
     { role: 'tool', tool_call_id: call.id, content: 'result' }];
@@ -401,3 +407,75 @@ if (process.env.GATEWAY_OFFLINE_SMOKE === '1') {
     t.diagnostic('One HTTPS plan → offline llama → read_file(sample.txt) → DONE, listener and binder stopped');
   });
 }
+
+test('sticky hint overrides opener, moves after verified 429 and stays on the new slot', async t => {
+  const { send, calls, trace } = await setup(t, (res, i) => {
+    if (i === 3) return reject(res, 'busy');
+    stream(res, 'ok');
+  }, { pool: true });
+  const headers = { 'x-rate-limit-proxy-conversation-id': 'CANARY_HINT' };
+  for (const content of ['one', 'two', 'three', 'four']) {
+    const body = { ...request, messages: [{ role: 'user', content: 'CANARY_' + content }] };
+    assert.match(await (await send('native', body, undefined, headers)).text(), /DONE/);
+    // Let the first key recover so sticking to slot two cannot be explained by cooldown.
+    if (content === 'three') {
+      const finished = performance.now();
+      await sleep(1100);
+      const elapsed = performance.now() - finished;
+      assert.ok(elapsed >= 1000);
+      t.diagnostic('After failover response, waited ' + elapsed + ' ms before same-chat turn (1000 ms cooldown)');
+    }
+  }
+  assert.match(await (await send('native', request, undefined, {
+    'x-rate-limit-proxy-conversation-id': 'CANARY_OTHER',
+  })).text(), /DONE/);
+  assert.match(await (await send('xml', request, undefined, headers)).text(), /DONE/);
+  assert.deepEqual(calls.map(c => c.auth), ['REMOTE_native', 'REMOTE_native', 'REMOTE_native',
+    'SECOND_native', 'SECOND_native', 'REMOTE_native', 'REMOTE_xml'].map(k => 'Bearer CANARY_' + k));
+  assert.deepEqual(calls[2].body, calls[3].body);
+  assert.ok(calls.every(c => c.hint === undefined));
+  const rows = trace.snapshot();
+  assert.deepEqual([rows[3].previousSlot, rows[3].slot, rows[3].attempts], [1, 2, 2]);
+  assert.match(render(rows), /1 → 2/);
+  assert.doesNotMatch(JSON.stringify(rows) + render(rows), /CANARY/);
+});
+
+for (const mode of ['xml', 'bind']) {
+  test(mode + ' retries transformed bytes on the other key before local conversion', async t => {
+    let binds = 0;
+    const binder = { drain() {}, async run() { binds++; return bound; } };
+    const { send, calls } = await setup(t, (res, i) => {
+      if (i === 1) return reject(res, 'busy');
+      stream(res, mode === 'bind' ? plan : xml);
+    }, { pool: true, binder });
+    const text = await (await send(mode, mode === 'bind' ? bindRequest : request)).text();
+    if (mode === 'bind') readCall(text);
+    else assert.match(text, /call_1/);
+    assert.equal(binds, mode === 'bind' ? 1 : 0);
+    assert.deepEqual(calls.map(c => c.auth), ['Bearer CANARY_REMOTE_' + mode, 'Bearer CANARY_SECOND_' + mode]);
+    assert.deepEqual(calls[0].body, calls[1].body);
+  });
+}
+
+test('pool preserves unknown, terminal and second verified 429s without a hint', async t => {
+  const replies = ['unknown', 'insufficient_quota', 'busy', 'busy'].map((code, i) => ({
+    body: JSON.stringify({ error: { code }, attempt: i + 1 }), delay: String(i + 1),
+  }));
+  const { send, calls, trace } = await setup(t, (res, i) => {
+    const { body, delay } = replies[i - 1];
+    res.writeHead(429, { 'retry-after': delay, 'content-type': 'application/json' });
+    res.end(body);
+  }, { pool: true });
+  for (const count of [1, 2, 4]) {
+    const response = await send('native', {});
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get('retry-after'), replies[count - 1].delay);
+    assert.equal(await response.text(), replies[count - 1].body);
+    assert.equal(calls.length, count);
+  }
+  assert.deepEqual(calls.map(c => c.auth), ['REMOTE', 'SECOND', 'REMOTE', 'SECOND'].map(k => 'Bearer CANARY_' + k + '_native'));
+  const [row] = trace.snapshot();
+  assert.deepEqual([row.previousSlot, row.slot, row.status, row.attempts], [1, 2, 429, 2]);
+  assert.match(render([row]), /1 → 2/);
+  assert.match(render([row]), /No hint/);
+});

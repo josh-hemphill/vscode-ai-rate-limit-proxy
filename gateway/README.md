@@ -16,10 +16,18 @@ node --test gateway/*.test.cjs
 code --extensionDevelopmentPath="$PWD/gateway" --new-window "$PWD"
 ```
 
-1. In the development window, run **AI Gateway: Start**. For native and then XML, enter a full HTTPS chat completions URL without query or embedded credentials, a bearer key and optionally a verified transient error code. Use distinct keys for the same URL. Leave the code blank unless the provider guarantees the error rejects generation before processing. Replay requires a matching error code or type and valid Retry-After. Both attempts use the same transformed bytes and key. A second rejection ends the request.
+1. In the development window, run **AI Gateway: Start**. For native and then XML, enter a full HTTPS chat completions URL without query or embedded credentials, a bearer key, an optional second key and optionally a verified transient error code. Use distinct keys for the same URL. Leave the code blank unless the provider guarantees the error rejects generation before processing. Replay requires a matching error code or type and valid Retry-After. Both attempts use identical transformed bytes. Leave the second key blank to keep both attempts on the same key. A second rejection ends the request.
 2. Use **AI Gateway: Copy Connection Value** to copy each profile's URL and local bearer key separately into a temporary Custom Endpoint. Clipboard history can retain the key. Use only the local key in the editor. The listener uses a random 127.0.0.1 port and session-only credentials. Requests with an Origin header are refused. No secrets are imported or persisted by Gateway.
 3. Open **AI Gateway: Inspect Requests**. The script-free view shows the latest 100 requests in memory, including numeric ID, mode, key slot, attempt count, verified retry, HTTP status, elapsed milliseconds at last event and outcome. **AI Gateway: Clear Inspector** or closing the panel clears those rows. No prompts, provider URLs, free-form errors or credentials are logged.
 4. To roll back, reselect the original provider, remove the temporary endpoints and run **AI Gateway: Stop** or close the development window. Starting again creates new local keys and URLs.
+
+## Optional sticky failover
+
+For each native, XML or bind profile, use only interchangeable keys with equivalent permissions, independent quotas and provider authorization. Both can receive conversation data. Never use this to bypass shared limits. Confirm **Enable sticky failover** for each pair. Cancelling aborts startup. To revert, stop and restart with the second key blank, then replace the editor connection values.
+
+With two keys, new conversations rotate between available slots even when retry is disabled. The listener uses a private digest of the first user text as a best-effort hint. Identical openers may share a slot. Clients can override it with a stable `x-rate-limit-proxy-conversation-id` header (1–256 visible ASCII characters excluding commas). Gateway strips that header before forwarding. Assignments expire after an hour of inactivity and may be evicted or reset on restart. Without a hint, requests rotate independently and the inspector shows **No hint**.
+
+A verified 429 cools down the affected key for the requested interval. Gateway may immediately retry once on the other available key within its wait budget. Later turns follow the new slot while healthy. The inspector shows a switch such as **1 → 2** even if the second attempt also returns 429. Unknown and terminal errors pass through without retry.
 
 ## Supported exchange
 
