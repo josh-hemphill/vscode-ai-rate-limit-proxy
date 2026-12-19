@@ -538,3 +538,19 @@ test('inspector isolates pending, cancelled and locally failed attempts', () => 
   assert.deepEqual([cancelled.state, cancelled.attempts, cancelled.history[0].slot], ['Cancelled', 1, 1]);
   assert.doesNotMatch(JSON.stringify([failed,cancelled]) + render([failed,cancelled]), /CANARY|Failover|Same-key/);
 });
+
+test('an unverified second 429 preserves only the first slot’s verified cooldown', async t => {
+  const { send, trace, calls } = await setup(t, (res, i) =>
+    reject(res, i === 1 ? 'busy' : 'unknown'), { pool: true });
+  const response = await send('native', {});
+  assert.equal(response.status, 429);
+  assert.deepEqual(await response.json(), { error: { code: 'unknown' } });
+  assert.equal(calls.length, 2);
+  const [row] = trace.snapshot();
+  assert.deepEqual(row.history.map(a => [a.slot, a.status]), [[1,429],[2,429]]);
+  assert.ok(row.history[0].cooldown > 0);
+  assert.equal(row.history[1].cooldown, undefined);
+  const html = render([row]);
+  assert.equal(html.match(/Verified 429/g).length, 1);
+  assert.match(html, /Start · Slot 1 .*Verified 429 .*\nFailover · Slot 2 .*HTTP 429/);
+});
