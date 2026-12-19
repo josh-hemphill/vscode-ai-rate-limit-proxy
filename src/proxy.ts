@@ -91,7 +91,20 @@ const defaults = {
 
 export const proxyLimits = Object.freeze(defaults);
 
+// Optional per-route adapter. Prepare once before dispatch; transform only a
+// complete successful SSE response, before committing anything downstream.
+interface Adapter {
+  prepare(body: Buffer, signal: AbortSignal): Promise<{
+    body: Buffer;
+    convert(sse: Buffer, signal: AbortSignal): Promise<Buffer>;
+  }>;
+}
+
 interface StartOptions {
+  readonly adapters?: ReadonlyMap<string, Adapter>;
+  readonly rejectOrigin?: boolean;
+  readonly onFinish?: (requestId: number) => void;
+  readonly onAttempt?: (requestId: number, slot: number) => void;
   readonly onEvent?: (event: ProxyEvent) => void;
   readonly limits?: Partial<typeof defaults>;
   readonly ca?: string | Buffer;
@@ -444,7 +457,7 @@ export async function startListener(
       event({ kind: 'response', status: failure.status, source: 'local', detail: failure.message });
       sendFailure(response, failure, headers);
     };
-    if (request.headers.host !== `${loopback}:${port}` || !target) {
+    if (request.headers.host !== `${loopback}:${port}` || !target || (options.rejectOrigin && request.headers.origin !== undefined)) {
       rejectLocal(new ProxyFailure(404, 'Unknown proxy endpoint.'));
       return;
     }
@@ -502,6 +515,17 @@ export async function startListener(
         uploadTimer.clear();
       }
       const affinity = target.sticky ? conversationHint(request.headers, body) : undefined;
+      const adapter = target.id && options.adapters?.get(target.id);
+      if (adapter && (request.headers['content-encoding'] ?? 'identity').toLowerCase() !== 'identity') {
+        throw new ProxyFailure(400, 'Expected uncompressed request.');
+      }
+      const prepared = adapter ? await adapter.prepare(body, beforeResponse) : undefined;
+      if (prepared) {
+        if (prepared.body.length > limits.bodyBytes) {
+          throw new ProxyFailure(400, 'Unsupported adapted request.');
+        }
+        body = prepared.body;
+      }
       if (target.sticky && !affinity) event({ kind: 'no-affinity' });
       let retained: Buffered429 | undefined;
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -547,6 +571,8 @@ export async function startListener(
           if (!terminal) {
             const { auth, agent } = target.lanes[index];
             const headers = forwardHeaders(request, body, auth);
+            if (prepared) headers['content-type'] = 'application/json';
+            options.onAttempt?.(requestId, index + 1);
             upstream = await getResponse(url, headers, body, agent, beforeResponse);
             const status = upstream.statusCode!;
             const reader = new BodyReader(upstream);
@@ -590,6 +616,33 @@ export async function startListener(
         }
         if (stream) {
           beforeResponse.throwIfAborted();
+          if (prepared && upstream!.statusCode! >= 200 && upstream!.statusCode! < 300) {
+            const source = upstream!;
+            if (source.statusCode !== 200 || (source.headers['content-encoding'] ?? 'identity').toLowerCase() !== 'identity'
+                || source.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'text/event-stream') {
+              throw new ProxyFailure(502, 'Expected uncompressed event stream.');
+            }
+            const chunks: Buffer[] = [];
+            let bytes = 0;
+            for (;;) {
+              const chunk = await bounded(limits.streamIdleMs, 'idle', beforeResponse, s => stream.reader.next(s));
+              if (chunk.done) break;
+              bytes += chunk.value.length;
+              if (bytes > limits.bodyBytes) throw new ProxyFailure(502, 'Adapter response too large.');
+              chunks.push(chunk.value);
+            }
+            if (!source.complete) throw new ProxyFailure(502, 'Incomplete adapter response.');
+            const result = await prepared.convert(Buffer.concat(chunks), beforeResponse);
+            beforeResponse.throwIfAborted();
+            if (result.length > limits.bodyBytes) throw new ProxyFailure(502, 'Adapter output too large.');
+            headerTimer.clear();
+            event({ kind: 'response', status: 200, source: 'upstream' });
+            response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
+            response.end(result);
+            await finishWrite();
+            event({ kind: 'complete', completion: 'done' });
+            return;
+          }
           headerTimer.clear();
           event({ kind: 'response', status: upstream!.statusCode!, source: 'upstream' });
           const completion = await relay(upstream!, stream.reader, response, stream.prefix, lifetime, limits);
@@ -613,7 +666,8 @@ export async function startListener(
       response.off('close', cancel);
       active--;
       target.active--;
-      if (client.signal.aborted) event({ kind: 'cancelled' });
+      if (client.signal.aborted || (options.onFinish && closing.signal.aborted)) event({ kind: 'cancelled' });
+      options.onFinish?.(requestId);
     }
   }
 
