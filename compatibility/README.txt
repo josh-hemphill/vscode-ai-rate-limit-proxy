@@ -115,3 +115,48 @@ such as COMPAT_90_HEADER_CLI2. The proxy returns the fixture's original 429
 without replay and honors the cooldown for later requests. Wait for the
 cooldown to expire or restart this local test proxy before trying a new case. Stop both
 processes with Ctrl+C when done.
+
+Three-proxy compatibility baseline
+==================================
+
+From the repository root on Linux, use Node 24+, pnpm 11.5.0, Git, Bash,
+OpenSSL, sha256sum and stable Rust with a native build toolchain.
+
+    pnpm install --frozen-lockfile
+    RUSTUP_TOOLCHAIN=stable bash compatibility/run-baseline.sh
+
+The script fetches exact Normalizer and Sidecar commits from GitHub and builds
+their locked Cargo workspaces in a temporary directory. Allow network access
+for source and dependency downloads. The tests use loopback only. They need
+no provider account, editor, GPU, llama-server or GGUF file. The separate
+editor fixture above still covers Copilot's actual wait-and-resume behavior.
+
+For repeated offline tests after building the three projects, pass absolute
+paths to the two trusted proxy executables from the pinned revisions.
+
+    NORMALIZER_PROXY=/path/to/normalizer-proxy \
+    SIDECAR_PROXY=/path/to/sidecar-proxy \
+      node --test compatibility/baseline.test.cjs
+
+Expected observations
+---------------------
+
+* The TypeScript proxy waits at least one second on a confirmed transient
+  429, then submits the same JSON request once. The upstream withholds
+  [DONE] until the client receives the first complete SSE event.
+* Normalizer extracts read_file with the original arguments and call ID,
+  then converts the call and editor result back into XML history. It keeps
+  the provider's stop finish reason on this non-streaming JSON response.
+* Sidecar receives the same tool definition on a pass-through route. Only
+  the local fake binder selects an action and fills its arguments. The
+  upstream sees no structured tools or tool_choice. The editor receives
+  one tool call with finish reason tool_calls and no intermediate plan.
+  This check does not imply that all prose or context stays local.
+* Both Rust tool paths currently relay a 429 body without Retry-After.
+  Neither retries or starts binding after that rejection.
+
+The last observation and Normalizer's stop marker document current limitations.
+For Gateway, handle retry before tool conversion, preserve the original 429 and
+its timing header when replay is unsafe, and emit tool_calls for extracted
+calls. Review those differences explicitly when adding Gateway comparisons.
+Change reference SHAs in run-baseline.sh only after reviewing changed behavior.
