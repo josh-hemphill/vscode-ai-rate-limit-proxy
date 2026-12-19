@@ -1,6 +1,9 @@
 {
   "name": "ai-gateway-dev",
   "displayName": "AI Gateway (Development)",
+  "description": "Local Chat Completions gateway with retry, XML tools and optional local binding.",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "https://github.com/josh-hemphill/vscode-ai-rate-limit-proxy.git" },
   "publisher": "jo-hemphill",
   "version": "0.0.1",
   "private": true,
