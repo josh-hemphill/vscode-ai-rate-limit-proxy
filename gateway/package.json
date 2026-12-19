@@ -1,0 +1,20 @@
+{
+  "name": "ai-gateway-dev",
+  "displayName": "AI Gateway (Development)",
+  "publisher": "jo-hemphill",
+  "version": "0.0.1",
+  "private": true,
+  "engines": { "vscode": "^1.148.0" },
+  "extensionKind": ["ui"],
+  "capabilities": { "untrustedWorkspaces": { "supported": false }, "virtualWorkspaces": { "supported": false } },
+  "main": "./extension.cjs",
+  "contributes": {
+    "commands": [
+      { "command": "aiGateway.start", "title": "AI Gateway: Start" },
+      { "command": "aiGateway.stop", "title": "AI Gateway: Stop" },
+      { "command": "aiGateway.copy", "title": "AI Gateway: Copy Connection Value" },
+      { "command": "aiGateway.inspect", "title": "AI Gateway: Inspect Requests" },
+      { "command": "aiGateway.clear", "title": "AI Gateway: Clear Inspector" }
+    ]
+  }
+}
