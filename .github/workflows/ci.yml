@@ -41,3 +41,21 @@ jobs:
       - run: xvfb-run -a pnpm test:vscode
         env:
           VSCODE_TEST_VERSION: ${{ matrix.vscode }}
+
+  compatibility:
+    name: Three-proxy compatibility baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@f53f5227a9e83886ab598c617f3c170fab62f0d3 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: bash compatibility/run-baseline.sh
+        env:
+          RUSTUP_TOOLCHAIN: stable
