@@ -5,7 +5,7 @@
   "license": "MIT",
   "repository": { "type": "git", "url": "https://github.com/josh-hemphill/vscode-ai-rate-limit-proxy.git" },
   "publisher": "jo-hemphill",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "private": true,
   "engines": { "vscode": "^1.148.0" },
   "extensionKind": ["ui"],
