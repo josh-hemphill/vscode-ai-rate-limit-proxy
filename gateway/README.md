@@ -1,25 +1,35 @@
 # AI Gateway development preview
 
-This separate extension runs from a trusted local checkout on Linux. It shares the TypeScript transport with AI Rate Limit Proxy. The existing extension and CLI still start without a worker. There is no Gateway VSIX or automatic change to editor settings.
+This separate Linux x64 preview shares the TypeScript transport with AI Rate Limit Proxy. It has its own extension ID and commands. The original proxy and CLI still run without a worker. Gateway leaves editor settings and model files alone.
 
-## Run from the repository root
+## Install the local preview
 
-Use desktop VS Code 1.148 or newer, Node 24+, pnpm 11.5.0, OpenSSL, stable Rust and a native build toolchain. Leave Cargo's target directory at its default. The tests use a disposable certificate, loopback HTTPS and synthetic keys. Process cleanup checks use Linux /proc.
+Use a trusted local workspace in desktop VS Code 1.148 or newer on Linux x64 with a compatible glibc. Build on the target system or use a trusted build for your distribution. This unsigned development package has no automatic updates. Verify its SHA-256 against the builder's output before installing.
+
+1. Choose **Extensions: Install from VSIX** and select `ai-gateway-dev-linux-x64.vsix`. Alternatively run `code --install-extension artifacts/ai-gateway-dev-linux-x64.vsix` from the build checkout.
+2. Follow **Connect a session** below. The package includes the XML worker. Running it needs no source checkout, Rust or external Node installation. Local binding still needs the separate archive and model described below.
+3. To remove the preview, stop Gateway, remove its temporary endpoints and uninstall **AI Gateway (Development)** (`jo-hemphill.ai-gateway-dev`). Reload if prompted.
+
+## Build from the repository root
+
+Use Python 3.10+, unzip, Node 24+, pnpm 11.5.0, OpenSSL, stable Rust and a native build toolchain. Leave Cargo's target directory at its default. The tests use a disposable certificate, loopback HTTPS and synthetic keys. Process cleanup checks use Linux /proc.
 
 ```sh
 pnpm install --frozen-lockfile
 pnpm lint
 pnpm test
-pnpm build
-cargo build --locked --manifest-path gateway/Cargo.toml
+pnpm run package:gateway
 node --test gateway/*.test.cjs
-code --extensionDevelopmentPath="$PWD/gateway" --new-window "$PWD"
 ```
 
-1. In the development window, run **AI Gateway: Start**. For native and then XML, enter a full HTTPS chat completions URL without query or embedded credentials, a bearer key, an optional second key and optionally a verified transient error code. Use distinct keys for the same URL. Leave the code blank unless the provider guarantees the error rejects generation before processing. Replay requires a matching error code or type and valid Retry-After. Both attempts use identical transformed bytes. Leave the second key blank to keep both attempts on the same key. A second rejection ends the request.
+The packaging command builds the transport and locked release worker, verifies the VSIX and runs the Gateway suite on its extracted files. Only a successful run replaces `artifacts/ai-gateway-dev-linux-x64.vsix`. If the build fails, an older package may remain. To run from source instead, use `code --extensionDevelopmentPath="$PWD/gateway" --new-window "$PWD"` after building, without installing the preview in that profile.
+
+## Connect a session
+
+1. In the VS Code window, run **AI Gateway: Start**. For native and then XML, enter a full HTTPS chat completions URL without query or embedded credentials, a bearer key, an optional second key and optionally a verified transient error code. Use distinct keys for the same URL. Leave the code blank unless the provider guarantees the error rejects generation before processing. Replay requires a matching error code or type and valid Retry-After. Both attempts use identical transformed bytes. Leave the second key blank to keep both attempts on the same key. A second rejection ends the request.
 2. Use **AI Gateway: Copy Connection Value** to copy each profile's URL and local bearer key separately into a temporary Custom Endpoint. Clipboard history can retain the key. Use only the local key in the editor. The listener uses a random 127.0.0.1 port and session-only credentials. Requests with an Origin header are refused. No secrets are imported or persisted by Gateway.
-3. Open **AI Gateway: Inspect Requests**. The script-free view shows the latest 100 requests in memory, including numeric ID, mode, key slot, attempt count, verified retry, HTTP status, elapsed milliseconds at last event and outcome. **AI Gateway: Clear Inspector** or closing the panel clears those rows. No prompts, provider URLs, free-form errors or credentials are logged.
-4. To roll back, reselect the original provider, remove the temporary endpoints and run **AI Gateway: Stop** or close the development window. Starting again creates new local keys and URLs.
+3. Open **AI Gateway: Inspect Requests**. The script-free view shows the latest 100 requests in memory, including numeric ID, mode, key slot, affinity, attempt count, verified retry, HTTP status, elapsed milliseconds at last event and outcome. **AI Gateway: Clear Inspector** or closing the panel clears those rows. No prompts, provider URLs, free-form errors or credentials are logged.
+4. To roll back, reselect the original provider, remove the temporary endpoints and run **AI Gateway: Stop** or close the VS Code window. Starting again creates new local keys and URLs.
 
 ## Optional sticky failover
 

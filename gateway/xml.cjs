@@ -8,7 +8,7 @@ function check(ok) {
   if (!ok) throw new Error('Unsupported XML tool exchange');
 }
 
-function worker(frame, signal, binary = join(__dirname, 'target/debug/gateway-xml'), timeout = 3000) {
+function worker(frame, signal, binary = join(__dirname, 'target/release/gateway-xml'), timeout = 3000) {
   signal.throwIfAborted();
   const input = Buffer.from(JSON.stringify(frame));
   check(input.length <= maxFrame);
