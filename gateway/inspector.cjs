@@ -23,6 +23,8 @@ function inspector(refresh = () => {}) {
     }
     update(id, row => {
       switch (kind) {
+        case 'no-affinity': row.unbound = true; break;
+        case 'failover': row.previousSlot = event.previousSlot; break;
         case 'cooldown':
           row.retry = 'Verified 429';
           row.status = 429;
@@ -57,7 +59,8 @@ function inspector(refresh = () => {}) {
 
 function render(rows) {
   const escape = value => String(value ?? '—').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-  const cells = rows.map(r => [r.id, r.mode, r.slot, r.attempts, r.retry, r.status, r.elapsed, r.state]
+  const cells = rows.map(r => [r.id, r.mode,
+    r.previousSlot ? r.previousSlot + ' → ' + r.slot : r.slot, r.unbound ? 'No hint' : undefined, r.attempts, r.retry, r.status, r.elapsed, r.state]
     .map(value => '<td>' + escape(value) + '</td>').join(''));
   return `<!doctype html><html><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
@@ -65,7 +68,7 @@ function render(rows) {
 td,th{text-align:left;padding:8px;border-bottom:1px solid var(--vscode-panel-border)}
 th{color:var(--vscode-descriptionForeground)}td:last-child{font-weight:600}</style></head>
 <body><h2>Gateway requests</h2><p>Latest 100 · In memory · Elapsed time at last event</p>
-<table><thead><tr><th>ID</th><th>Mode</th><th>Key slot</th><th>Attempts</th><th>Retry</th><th>HTTP</th><th>ms</th><th>Outcome</th></tr></thead>
+<table><thead><tr><th>ID</th><th>Mode</th><th>Key slot</th><th>Affinity</th><th>Attempts</th><th>Retry</th><th>HTTP</th><th>ms</th><th>Outcome</th></tr></thead>
 <tbody>${cells.map(c => '<tr>' + c + '</tr>').join('')}</tbody></table>
 ${rows.length ? '' : '<p>Waiting for requests…</p>'}</body></html>`;
 }

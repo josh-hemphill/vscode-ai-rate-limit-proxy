@@ -75,9 +75,22 @@ exports.activate = context => {
       if (url.search) throw new Error();
       const key = await vscode.window.showInputBox({ prompt: id + ' · Bearer key for ' + url.origin, password: true });
       if (!key) return;
+      const second = await vscode.window.showInputBox({
+        prompt: id + ' · Optional second interchangeable bearer key for ' + url.origin + ' (blank for single key)',
+        password: true,
+      });
+      if (second === undefined) return;
+      if (second) {
+        const consent = await vscode.window.showWarningMessage(
+          id + ' · Both keys can receive conversations at ' + url.origin +
+          '. A verified 429 may retry immediately on the other key. Use only authorized keys with equivalent access and separate quotas, never to bypass shared limits.',
+          { modal: true }, 'Enable sticky failover');
+        if (consent !== 'Enable sticky failover') return;
+      }
       const code = await vscode.window.showInputBox({ prompt: id + ' · Verified pre-generation 429 code (blank disables replay)' });
       if (code === undefined) return;
-      profiles.push({ id, upstream, keys: [key], localKey: randomBytes(32).toString('hex'), auth: 'bearer',
+      profiles.push({ id, upstream, keys: second ? [key, second] : [key], strategy: 'sticky', allowKeyFailover: !!second,
+        localKey: randomBytes(32).toString('hex'), auth: 'bearer',
         retry: { transientCodes: code.trim() ? [code.trim()] : [], terminalCodes: [], jsonSecondsPath: [],
           trustHeaderOnly429: false, trustJsonSeconds429: false } });
     }
